@@ -218,6 +218,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LDS_PRIVATE_WHY", "Logs why each wave64 LDS program is not proven lane-private."),
     ("VICTORY_LDS_SUBWORD_CAS", "Uses atomic CAS loops for byte/16-bit LDS writes instead of two-step and/or."),
     ("VICTORY_LDS_UNIFORM_STRICT", "Stricter check before treating a shared-memory read as wave-uniform."),
+    ("VICTORY_LEVELS_ALL", "Every large texture can be shown smaller: none refused on a full card."),
     ("VICTORY_LIBRARY_BESIDE", "Opens the pipeline library early; boot draws do not wait for it."),
     ("VICTORY_LIBRARY_CAP_MB", "Keeps the pipeline library file to this many MB; past it the next start begins anew."),
     ("VICTORY_LIBRARY_SAVE_BATCH", "Batches full pipeline library disk writes to 64 pipelines or 10 min."),

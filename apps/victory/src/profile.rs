@@ -111,6 +111,10 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // kept for render targets against a line of 8,474), 19,547 of them waiting.
     out.push(("VICTORY_TEXTURE_MAX_TILES".to_owned(), "64".to_owned()));
     out.push(("VICTORY_TEXTURE_SHRINK".to_owned(), "1".to_owned()));
+    // And every large 2D texture made level by level, so those caps reach all of them: the
+    // runs of 1 December had 1,626 such textures (333 MB) and 23,632 made whole (3,599 MB)
+    // that were refused instead. Everything shows, smaller where the card is full.
+    out.push(("VICTORY_LEVELS_ALL".to_owned(), "1".to_owned()));
     // The card copies of title memory halved for a 10 GB card: El1xr's set keeps 1,536 MB of
     // windows (draw data) and 1,536 MB of buffer copies on its 32 GB RTX 5090. The runs of
     // 1 December held 2,372 MB of them (4,739 copies) while textures were refused: 547 times
@@ -355,6 +359,7 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_GUARD_4K"), ["1"], "fault unlocked needs the 4 KiB guards");
         assert_eq!(value(&all, "VICTORY_TEXTURE_MAX_TILES"), ["64"]);
         assert_eq!(value(&all, "VICTORY_TEXTURE_SHRINK"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_LEVELS_ALL"), ["1"], "the caps reach every large texture");
         assert_eq!(value(&all, "VICTORY_LEVELS_ON_DEMAND"), ["1"], "both texture caps need levels on demand");
         assert_eq!(value(&all, "VICTORY_CARD_WINDOWS_MB"), ["768"], "El1xr's 1536 halved, once");
         assert_eq!(value(&all, "VICTORY_CARD_BUFFERS_MB"), ["768"], "El1xr's 1536 halved, once");

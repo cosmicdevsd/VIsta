@@ -121,6 +121,17 @@ fn parse_floor(value: Option<&str>) -> u64 {
         .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
 }
 
+/// (VIsta) `VICTORY_LEVELS_ALL=1` (restart, off by default): every texture of the shape and
+/// size levels on demand takes is made this way, not only those whose title memory holds part
+/// of their levels. A texture held whole then takes the card's memory level by level too, so
+/// the caps of `tiles::shrink` (the permanent one and the one near the line) reach it: a full
+/// card shows it from a smaller level instead of refusing it. On the 3080 at Series S, 1,626
+/// textures (333 MB) were made this way and 23,632 others (3,599 MB) whole and refused.
+pub(crate) fn all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_ALL").is_some_and(|v| v == "1"))
+}
+
 /// The bytes from which a texture is made this way: a megabyte, or
 /// `VICTORY_LEVELS_MIN_KB`. (The accounting of run 189: the levels not
 /// held are 1.9 MB a copy on some 1,600 copies; a 512x512 texture has six
