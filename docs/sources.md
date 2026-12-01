@@ -48,9 +48,16 @@ So:
 | AMD's FSR 3 DLLs looked for in `%LOCALAPPDATA%/VIsta/fsr`, a folder runner rebuilds keep | VIsta | profile | |
 | **Series X: DLSS Quality by default** (`VICTORY_UPSCALE=dlss`, `VICTORY_UPSCALE_QUALITY=quality`: 1706x960 for 2560x1440) | measured here | profile | baseline run, 1 December, Series X at the full 2560x1440: 9 to 19 fps (median 14.4), preparing 18 to 24 ms (VI-BR: 50 to 85), the card 68 to 84 % busy and full (8,977 MB against a line of 8,595), textures refused |
 | **Textures actively downscaled**: no level of more than 64 tiles (4 MiB) on the card from the first frame (`VICTORY_TEXTURE_MAX_TILES=64`, new in VIsta: the 4096x4096 tops of the largest textures go, they show from 2048), and El1xr's shrink near the line on top (`VICTORY_TEXTURE_SHRINK=1`, from WalkEmDownTony223/VIctory-NVIDIA-8GB) | VIsta + El1xr | `tiles/shrink.rs`, `tiles.rs`, profile | run of 1 December with DLSS Quality: 96 refusals, 19,547 textures waiting (7,972 MB in use + 1,186 MB kept against a line of 8,474) |
+| **Card copies of title memory halved** (`VICTORY_CARD_WINDOWS_MB=768`, `VICTORY_CARD_BUFFERS_MB=768`; El1xr's set: 1,536 each, for a 32 GB card) | measured here | profile | runs of 1 December: 2,372 MB of card copies while textures were refused 547 times (Series S, 94 % of the budget) and 452 (Series X, 106 %); the texture caps reach only textures with levels on demand (1,626, 333 MB), not the other 23,632 host textures (3,599 MB) |
 | **Series S system**: a 1920x1080 output (the title's FidelityFX takes no more: ScarlettPort #635) and the ray-tracing skinning passes left out (`VICTORY_SKIP_RT_SKIN=1`), on `--console series-s` or `VICTORY_CONSOLE=series-s` | VIsta, from ScarlettPort's measurements | profile | ScarlettPort, Series S on an RTX 3060: about 60 % more frames from the skip; not measured here yet |
 
 ## Next, in order
+
+0. **Downscale the host textures the caps do not reach** (23,632 of them, 3.6 GB at Series S):
+   VI-BR's `VICTORY_TEXTURE_MIP_DROP` (Marvisak/VIctory PR 2146, antikohza; about 460 lines
+   over texture creation, copies, views and copy-back) creates their copies without the top
+   level. El1xr has neither of its foundations (`base_level`, `held_only`): a port, if the
+   halved card copies do not make room enough.
 
 1. **Measure El1xr's base here** at Series X with frame generation off, then on (FSR 3: AMD's
    signed DLLs from FidelityFX SDK 2.1.0 are in `%LOCALAPPDATA%/VIsta/fsr`, signatures checked).

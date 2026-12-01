@@ -111,6 +111,15 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // kept for render targets against a line of 8,474), 19,547 of them waiting.
     out.push(("VICTORY_TEXTURE_MAX_TILES".to_owned(), "64".to_owned()));
     out.push(("VICTORY_TEXTURE_SHRINK".to_owned(), "1".to_owned()));
+    // The card copies of title memory halved for a 10 GB card: El1xr's set keeps 1,536 MB of
+    // windows (draw data) and 1,536 MB of buffer copies on its 32 GB RTX 5090. The runs of
+    // 1 December held 2,372 MB of them (4,739 copies) while textures were refused: 547 times
+    // at Series S (7,841 MB in use, 94 % of the budget) and 452 at Series X (106 %). The
+    // texture caps reach only textures with levels on demand (1,626 of them, 333 MB there);
+    // the other 23,632 host textures (3,599 MB) need this room. Not to 0: El1xr's -Quality
+    // mode (no windows on the card) says it costs about half the frame rate.
+    out.push(("VICTORY_CARD_WINDOWS_MB".to_owned(), "768".to_owned()));
+    out.push(("VICTORY_CARD_BUFFERS_MB".to_owned(), "768".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
@@ -347,6 +356,8 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_TEXTURE_MAX_TILES"), ["64"]);
         assert_eq!(value(&all, "VICTORY_TEXTURE_SHRINK"), ["1"]);
         assert_eq!(value(&all, "VICTORY_LEVELS_ON_DEMAND"), ["1"], "both texture caps need levels on demand");
+        assert_eq!(value(&all, "VICTORY_CARD_WINDOWS_MB"), ["768"], "El1xr's 1536 halved, once");
+        assert_eq!(value(&all, "VICTORY_CARD_BUFFERS_MB"), ["768"], "El1xr's 1536 halved, once");
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
