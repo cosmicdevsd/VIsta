@@ -9,7 +9,6 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
-pub(super) mod paired;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -31,6 +30,7 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    /// A 64-bit float.
     Double,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -109,11 +109,15 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpExt = 8,
     Bitcast = 11,
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
+    // Not emitted: WARP removes the D3D12 device on `fcmp false`/`fcmp true`,
+    // so `v_cmp_f_*` and `v_cmp_tru_*` lower as constant lane booleans instead.
+    #[allow(dead_code)]
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -132,6 +136,7 @@ pub(crate) mod pred {
     pub const ULT: u8 = 12;
     pub const ULE: u8 = 13;
     pub const UNE: u8 = 14;
+    #[allow(dead_code)]
     pub const TRUE: u8 = 15;
     pub const EQ: u8 = 32;
     pub const NE: u8 = 33;
@@ -158,6 +163,8 @@ enum Op {
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
     Load(V),
+    /// A group-shared load the wait loop must repeat. Not folded with an earlier load.
+    VolatileLoad(V),
     /// Pointer, value.
     Store(V, V),
     AtomicRmw(Rmw, V, V),
@@ -227,15 +234,92 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
+    redirect: HashMap<usize, usize>,
+    /// The entry's `"fp32-denorm-mode"` (`VICTORY_FP32_DENORM`); `None` leaves it out (`any`).
+    pub fp32_denorm: Option<&'static str>,
 }
 
 impl Module {
-    #[cfg(test)]
-    pub(super) fn calls(&self, name: &str) -> usize {
-        let Some(&f) = self.func_ids.get(name) else {
-            return 0;
+    /// Whether `v` is demonstrably an integer or bit-packed value (such as
+    /// `R9G9B9E5` packed with `or`/`shl`, or a 32-bit bitmask accumulated in
+    /// LDS with `atomicrmw or`) rather than an IEEE-754 float.
+    pub(crate) fn is_integer_bits(&self, v: V) -> bool {
+        self.is_integer_bits_depth(v, 0)
+    }
+
+    fn is_integer_bits_depth(&self, v: V, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let V::Inst(id) = v else {
+            return false;
         };
-        self.insts.iter().filter(|i| matches!(i.op, Op::Call(id, _) if id == f)).count()
+        let inst = &self.insts[id as usize];
+        let is_i32 = matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32));
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, inner) => self.is_integer_bits_depth(*inner, depth + 1),
+            // integer only when both sides are: a pick between integer bits and a float's
+            // bits keeps the scrub
+            Op::Select(_, a, b) if is_i32 => {
+                let side = |x: V| {
+                    matches!(x, V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(_)))
+                        || self.is_integer_bits_depth(x, depth + 1)
+                };
+                side(*a) && side(*b)
+            }
+            Op::Bin(Bin::Or, a, b) if is_i32 => {
+                // Exclude float sign-bit set `or(x, 0x8000_0000)`.
+                let is_sign_bit = |x: V| {
+                    matches!(x, V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(k) if (k as u32) == 0x8000_0000))
+                };
+                !is_sign_bit(*a) && !is_sign_bit(*b)
+            }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr | Bin::Add | Bin::Sub | Bin::Mul, ..)
+                if is_i32 =>
+            {
+                true
+            }
+            Op::Cast(Cast::FpToUi | Cast::FpToSi | Cast::ZExt | Cast::SExt, _) if is_i32 => true,
+            Op::Load(ptr) | Op::VolatileLoad(ptr) if is_i32 => {
+                let slot = self.lds_gep_slot(*ptr);
+                self.insts.iter().any(|other| match other.op {
+                    Op::AtomicRmw(
+                        Rmw::Or | Rmw::And | Rmw::Xor | Rmw::Add | Rmw::Sub,
+                        p2,
+                        _,
+                    ) => p2 == *ptr || (slot.is_some() && self.lds_gep_slot(p2) == slot),
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn lds_gep_slot(&self, ptr: V) -> Option<V> {
+        let V::Inst(id) = ptr else {
+            return None;
+        };
+        match &self.insts[id as usize].op {
+            Op::Gep(_, base, idxs) if matches!(base, V::Global(_)) && idxs.len() == 2 => {
+                Some(idxs[1])
+            }
+            _ => None,
+        }
+    }
+
+    /// Barrier flags emitted before cleanup, for translation regression tests.
+    #[cfg(test)]
+    pub(crate) fn barrier_modes(&self) -> Vec<u32> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match &inst.op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.barrier" => {
+                    Some(self.int_value(args[1]).expect("constant barrier flags") as u32)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn ty(&mut self, def: TypeDef) -> Ty {
@@ -309,6 +393,13 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    pub fn const_f32_bits(&self, v: V) -> Option<u32> {
+        let V::Const(id) = v else { return None };
+        match self.consts.get(id as usize)?.1 {
+            Const::Float(bits) => Some(bits),
+            _ => None,
+        }
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -331,6 +422,19 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// `x` where `v` is the integer negation `0 - x` of a value `x` that is no constant.
+    pub fn negation_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, a, x)
+                if self.int_value(a) == Some(0) && !matches!(x, V::Const(_)) =>
+            {
+                Some(x)
+            }
             _ => None,
         }
     }
@@ -417,7 +521,23 @@ impl Module {
         }
     }
 
+    fn follow(&self, mut block: usize) -> usize {
+        for _ in 0..64 {
+            match self.redirect.get(&block) {
+                Some(&next) if next != block => block = next,
+                _ => break,
+            }
+        }
+        block
+    }
+
+    /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
+    pub fn continues(&mut self, from: usize, to: usize) {
+        self.redirect.insert(from, to);
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        let block = self.follow(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -484,6 +604,13 @@ impl Module {
             panic!("load from a non-pointer")
         };
         self.push(block, ty, Op::Load(ptr))
+    }
+    /// A load the optimiser and the driver must not lift out of a wait loop.
+    pub fn load_volatile(&mut self, block: usize, ptr: V) -> V {
+        let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
+            panic!("load from a non-pointer")
+        };
+        self.push(block, ty, Op::VolatileLoad(ptr))
     }
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
@@ -564,7 +691,8 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one list per group; with a denormal mode, group 5 for the
+        // entry: the string attribute with a value (kind 4) "fp32-denorm-mode"="<mode>".
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -578,9 +706,18 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if let Some(mode) = self.fp32_denorm {
+            let mut r = vec![ENTRY_ATTR, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        let lists = if self.fp32_denorm.is_some() { ENTRY_ATTR } else { 4 };
+        for id in 1..=lists {
             w.record(2, &[id]);
         }
         w.exit();
@@ -646,7 +783,11 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = match f.attr {
+                Some(a) => a as u64,
+                None if f.body && self.fp32_denorm.is_some() => ENTRY_ATTR,
+                None => 0,
+            };
             w.record(
                 8,
                 &[
@@ -736,7 +877,7 @@ impl Module {
             let blk = &self.blocks[b];
             if let (Some(Term::Br(h)), true, [p]) = (
                 blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
+                blk.phis.is_empty() && blk.body.is_empty(),
                 &preds[b][..],
             ) && pos[h] < pos[b]
                 && !succs(*p).contains(&h)
@@ -877,6 +1018,8 @@ impl Module {
                     }
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
+                    // The last field is the volatile bit: the wait must read again.
+                    Op::VolatileLoad(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 1]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
@@ -907,6 +1050,8 @@ impl Module {
 }
 
 const MODULE_BLOCK: u64 = 8;
+/// The entry's attribute group and list (its denormal mode), after [`Attr`]'s.
+const ENTRY_ATTR: u64 = 5;
 const PARAMATTR_BLOCK: u64 = 9;
 const PARAMATTR_GROUP_BLOCK: u64 = 10;
 const CONSTANTS_BLOCK: u64 = 11;
@@ -922,7 +1067,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);
@@ -1206,45 +1351,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_latch_with_dead_phis_is_folded() {
-        // Two identical loops except one has an unread phi in its empty latch;
-        // both must fold the latch and emit identical bitcode.
-        let build = |with_dead_phi: bool| {
-            let mut m = Module::default();
-            let i32t = m.int(32);
-            let void = m.void();
-            let fty = m.func_ty(void, vec![i32t]);
-            let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
-            let main_ty = m.func_ty(void, vec![]);
-            m.function("main", main_ty, None, true);
-            let (entry, head, body, latch, exit) = (
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-            );
-            let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
-            m.terminate(entry, Term::Br(head));
-            let i = m.phi(head, i32t);
-            m.terminate(head, Term::Br(body));
-            let next = m.bin(body, Bin::Add, i, one);
-            let cond = m.cmp(body, pred::IULT, next, ten);
-            m.terminate(body, Term::CondBr(cond, latch, exit));
-            if with_dead_phi {
-                let dead = m.phi(latch, i32t);
-                m.set_phi(dead, vec![(next, body)]);
-            }
-            m.terminate(latch, Term::Br(head));
-            m.set_phi(i, vec![(z, entry), (next, latch)]);
-            let _ = m.call(exit, f, vec![next]);
-            m.terminate(exit, Term::Ret);
-            m.write()
-        };
-        assert_eq!(build(false), build(true));
-    }
-
-    #[test]
     fn successors_of_each_terminator() {
         assert!(successors(None).is_empty());
         assert!(successors(Some(Term::Ret)).is_empty());
@@ -1284,5 +1390,56 @@ mod tests {
                 fnv(&bytes)
             );
         }
+    }
+
+    #[test]
+    fn is_integer_bits_distinguishes_packed_ints_from_floats() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let b = m.new_block();
+        let c1 = m.i32(0x1e6);
+        let c18 = m.i32(18);
+        let c_exp = m.i32(15 << 27);
+        let sh = m.bin(b, Bin::Shl, c1, c18);
+        let packed = m.bin(b, Bin::Or, sh, c_exp);
+        let packed_f = m.cast(b, Cast::Bitcast, packed, f32t);
+        assert!(m.is_integer_bits(packed_f), "R9G9B9E5 packed or/shl must be integer bits");
+
+        let f1 = m.f32(1.0f32.to_bits());
+        let f2 = m.f32(2.0f32.to_bits());
+        let fsum = m.bin(b, Bin::Add, f1, f2);
+        assert!(!m.is_integer_bits(fsum), "float add must not be integer bits");
+
+        let fbits = m.cast(b, Cast::Bitcast, fsum, i32t);
+        let sign = m.i32(0x8000_0000);
+        let neg_bits = m.bin(b, Bin::Or, fbits, sign);
+        let neg_f = m.cast(b, Cast::Bitcast, neg_bits, f32t);
+        assert!(!m.is_integer_bits(neg_f), "float sign-bit set must not be integer bits");
+
+        let arr = m.ty(TypeDef::Array(4, i32t));
+        let lds = m.global("lds", arr, 3);
+        let z = m.i32(0);
+        let one = m.i32(1);
+        let p0 = m.element(b, lds, z);
+        let p1 = m.element(b, lds, one);
+        m.atomic(b, Rmw::Or, p0, one);
+        m.atomic(b, Rmw::UMax, p1, one);
+        let ld_mask = m.load(b, p0);
+        let ld_depth = m.load(b, p1);
+        let cond = m.cmp(b, pred::EQ, z, z);
+        let bounded = m.select(b, cond, ld_mask, z);
+        let bounded_f = m.cast(b, Cast::Bitcast, bounded, f32t);
+        let depth_f = m.cast(b, Cast::Bitcast, ld_depth, f32t);
+        assert!(m.is_integer_bits(bounded_f), "an LDS or-mask picked against 0 is integer bits");
+        assert!(!m.is_integer_bits(depth_f), "LDS atomicrmw-umax depth read must stay float-scrubbable");
+
+        let mixed = m.select(b, cond, bounded, fbits);
+        let mixed_f = m.cast(b, Cast::Bitcast, mixed, f32t);
+        assert!(!m.is_integer_bits(mixed_f), "a pick between integer bits and a float keeps the scrub");
+        let mixed_back = m.select(b, cond, fbits, packed);
+        assert!(!m.is_integer_bits(mixed_back), "either order");
+        let both = m.select(b, cond, packed, sh);
+        assert!(m.is_integer_bits(both), "a pick between two integer values is integer bits");
     }
 }

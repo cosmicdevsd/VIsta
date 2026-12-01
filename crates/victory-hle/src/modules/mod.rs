@@ -11,19 +11,19 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
-#[cfg(windows)]
 pub mod bink;
-#[cfg(windows)]
-pub mod bvh_builder;
+pub mod cmdline;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
-pub mod files;
+pub mod ffx;
 #[cfg(windows)]
 pub mod fidelityfx;
+#[cfg(windows)]
+pub mod files;
 pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]
@@ -32,11 +32,18 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
-pub mod rpcrt4;
+#[cfg(windows)]
+pub mod photo;
+#[cfg(windows)]
+pub mod placement;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod window_mode;
 pub mod xasync;
 pub mod xg;
+pub mod xg_audit;
+pub mod xg_oracle;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
@@ -54,6 +61,7 @@ use crate::HleModule;
 pub(crate) fn all() -> Vec<HleModule> {
     let mut all = vec![
         kernel::module(),
+        cmdline::module(),
         xgameruntime::module(),
         gameinput::module(),
         d3d12x::module(),
@@ -67,13 +75,19 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(media::module());
     #[cfg(windows)]
     all.push(dstorage::module());
+    // Only when asked for: the title's own upscaler runs otherwise.
+    #[cfg(windows)]
+    if fidelityfx::enabled() {
+        all.push(fidelityfx::module());
+    }
     #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
-    all.push(rpcrt4::module());
+    #[cfg(windows)]
+    all.push(placement::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]

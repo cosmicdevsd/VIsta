@@ -21,8 +21,10 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
-/// A byte address: a root parameter's, plus a constant and at most one
-/// value the program computes (an index times a stride, say).
+/// A byte address: a root parameter's, plus a constant and up to two
+/// values the program computes (a base index and an instruction offset,
+/// say). `dynamic2` is `Some` only when `dynamic` is `Some` and
+/// `VICTORY_ADDR_TWO_TERMS=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
@@ -31,6 +33,23 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    pub dynamic2: Option<Value>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ADDR_TWO_TERMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_ADDR_TWO_TERMS=1` (off by default, shader cache key): lower
+/// addresses that combine a computed base index and a computed instruction
+/// offset instead of refusing them (trustno1-coder/VIctory-NVIDIA #809).
+fn addr_two_terms() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ADDR_TWO_TERMS.with(std::cell::Cell::get) {
+        return v;
+    }
+    std::env::var("VICTORY_ADDR_TWO_TERMS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -138,6 +157,10 @@ pub struct RootIndexedView {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
+    /// Scalar values saved to a constant VGPR lane and restored within one block, even if
+    /// that VGPR is also used in ordinary vector operations. Filled only with
+    /// `VICTORY_WAVE32_NVIDIA=1` ([`crate::emit::nvidia`]); empty otherwise.
+    pub(crate) restored_lanes: std::collections::HashMap<Site, Moved>,
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, the dynamic term per lane).
     pub scalar: Vec<(Site, Address)>,
@@ -171,6 +194,10 @@ pub enum BvhNodes {
     /// (the title: the whole address space, or one structure's address in
     /// dword 0). Dwords 1 and 3, which hold its flags.
     Memory { word1: u32, word3: u32 },
+    /// Not a node test: the glass splice's marker (a trap temporary as the
+    /// descriptor, `emit::glass_splice::marker`), a ray query on a host top
+    /// level.
+    Native(crate::emit::glass_splice::Marker),
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -224,9 +251,14 @@ pub fn track(
     let mut offset_at =
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
-        t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
+            t.at.set(Some(site));
+            if crate::emit::nvidia::enabled()
+                && let Some(value) = t.restored(inst, Some(b))
+            {
+                out.restored_lanes.insert(site, value);
+            }
             let fail = |what| ShaderError::Unsupported {
                 offset: inst.machine.offset,
                 what,
@@ -251,7 +283,7 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
-                Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
+                Fields::Image { rsrc, cache, .. } if inst.name().starts_with("image_bvh") => {
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose
                     // type is a ray-tracing structure is a range of title
@@ -266,6 +298,10 @@ pub fn track(
                         _ => None,
                     };
                     match (word(1), word(3)) {
+                        _ if let Some(m) = crate::emit::glass_splice::marker(rsrc) => {
+                            let m = crate::emit::glass_splice::Marker { front: cache.slc, ..m };
+                            out.bvh.push((site, BvhNodes::Native(m)));
+                        }
                         (Some(Term::Const(word1)), Some(Term::Const(word3)))
                             if word3 >> 28 == crate::bvh::DESCRIPTOR_TYPE =>
                         {
@@ -343,12 +379,12 @@ pub fn track(
     for (block, (accesses, mut reads)) in first_lane_at {
         reads.sort_unstable();
         reads.dedup();
-        let proof = t
-            .waterfall(block, &accesses, &reads)
-            .map_err(|what| ShaderError::Unsupported {
-                offset: t.inst((block, accesses[0])).machine.offset,
-                what,
-            })?;
+        let proof =
+            t.waterfall(block, &accesses, &reads)
+                .map_err(|what| ShaderError::Unsupported {
+                    offset: t.inst((block, accesses[0])).machine.offset,
+                    what,
+                })?;
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
@@ -411,20 +447,13 @@ struct Tracer<'a> {
     meets: std::cell::RefCell<Meets>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
-    /// The block of the access being traced ([`Self::live`]).
-    at: std::cell::Cell<Option<usize>>,
+    /// The instruction site of the access being traced ([`Self::live`]).
+    at: std::cell::Cell<Option<Site>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
 /// its negation where not.
 type Known = Vec<(Bool, bool)>;
-
-/// Whether the lanes that read a descriptor are those EXEC lets run the access, not all that
-/// reach it ([`Tracer::descriptor`]; on unless `VICTORY_GUARDED_DESCRIPTORS=0`).
-fn guarded_descriptors() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDED_DESCRIPTORS").is_none_or(|v| v != "0"))
-}
 
 const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;
@@ -521,7 +550,7 @@ impl<'a> Tracer<'a> {
                 }
                 for inst in &block.insts {
                     for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        let new = match copy_source(inst, k).or_else(|| self.restored(inst, None)) {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
                             None => Some(Term::Value(v)),
@@ -621,7 +650,7 @@ impl<'a> Tracer<'a> {
         let i = scalar.binary_search_by_key(&load, |(site, _)| *site).ok()?;
         let address = scalar[i].1;
         let base = self.layout.get(address.param)?;
-        if base.root != RootType::Table {
+        if base.root != RootType::Table || address.dynamic2.is_some() {
             return None;
         }
         let dynamic = address.dynamic?;
@@ -754,9 +783,10 @@ impl<'a> Tracer<'a> {
     /// [`Self::code_high`], at most `depth` additions deep.
     fn code_high_in(&self, t: Term, depth: u32) -> bool {
         let Term::Value(x) = t else { return false };
-        if self.def(x).is_some_and(|i| {
-            i.name() == "s_getpc_b64" && i.writes.get(1).is_some_and(|w| w.1 == x)
-        }) {
+        if self
+            .def(x)
+            .is_some_and(|i| i.name() == "s_getpc_b64" && i.writes.get(1).is_some_and(|w| w.1 == x))
+        {
             return true;
         }
         depth > 0
@@ -888,6 +918,7 @@ impl<'a> Tracer<'a> {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                dynamic2: None,
             })
         } else {
             Err(why)
@@ -952,11 +983,20 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
-        }
+        let (dynamic, dynamic2) = match (s.dynamic, extra.dynamic) {
+            (Some(a), Some(b)) => {
+                if !addr_two_terms() {
+                    return Err("an address with two computed terms");
+                }
+                (Some(a), Some(b))
+            }
+            (a, b) => (a.or(b), None),
+        };
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
+            if dynamic2.is_some() {
+                return Err("an address with two computed terms");
+            }
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
@@ -965,11 +1005,16 @@ impl<'a> Tracer<'a> {
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
             let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
-            let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
+            let first = if joined {
+                0
+            } else {
+                pc.machine.offset as u32 + 4
+            };
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
-                dynamic: s.dynamic.or(extra.dynamic),
+                dynamic,
+                dynamic2: None,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -978,6 +1023,30 @@ impl<'a> Tracer<'a> {
             .ok_or("an address not from a root parameter")?;
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
+            // The table of vertex buffer descriptors a vertex program made
+            // from loose pieces gets in s0 and s1: a 64-bit address of which
+            // the code keeps 40 bits (`s_bfe_u32` of the high half, 8 bits
+            // from bit 0), at a constant offset (16 bytes a slot).
+            RootType::Other(crate::native::VERTEX_BUFFERS) => {
+                let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
+                let input = self.p.inputs.iter().find(|i| i.0 == high);
+                let high = Term::Value(input.ok_or("a vertex buffer table without its high half")?.1);
+                let kept = matches!(hi, Term::Value(v) if self.sop2(v, &["s_bfe_u32"]).is_some_and(
+                    |(_, [from, field])| from == high && field == Term::Const(0x8_0000)
+                ));
+                if !(kept || hi == high) {
+                    return Err("an address with an untracked high half");
+                }
+                if s.dynamic.is_some() || extra.dynamic.is_some() {
+                    return Err("a vertex buffer picked by a computed slot");
+                }
+                return Ok(Address {
+                    param,
+                    offset: s.offset.wrapping_add(extra.offset),
+                    dynamic: None,
+                    dynamic2: None,
+                });
+            }
             RootType::Descriptor => {
                 let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
@@ -987,7 +1056,6 @@ impl<'a> Tracer<'a> {
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
-        let dynamic = s.dynamic.or(extra.dynamic);
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
@@ -996,7 +1064,8 @@ impl<'a> Tracer<'a> {
         Ok(Address {
             param,
             offset: s.offset.wrapping_add(extra.offset),
-            dynamic: s.dynamic.or(extra.dynamic),
+            dynamic,
+            dynamic2,
         })
     }
 
@@ -1120,32 +1189,22 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, at site `(at, i)`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, (at, i): Site) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, at `at`.
+    fn descriptor(&self, inst: &Inst, op: &Operand, at: Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
-        let mut words = (0..dwords)
+        let words = (0..dwords)
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
-            && let Some(raw) = self.made_raw(&words)
-        {
-            words = raw.to_vec();
-        }
-        // Only the lanes that reach the access read the descriptor, and of
-        // those only the ones EXEC lets run it: in a program taken without
-        // its early-outs (`ir::without_early_outs`) the lanes that would
-        // have left walk on to the access with EXEC clear
-        // (`VICTORY_GUARDED_DESCRIPTORS=0`: as before, reaching alone).
-        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
-        if guarded_descriptors()
-            && let Some(guard) = self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten())
-        {
-            known.push((guard, true));
+        // Only the lanes that reach and run the access read the descriptor.
+        let mut known = Vec::new();
+        if let Some(l) = self.lanes {
+            known.push((l.reach[at.0], true));
+            if let Some(guard) = l.guards[at.0][at.1] {
+                known.push((guard, true));
+            }
         }
         self.classify(&words, &mut Vec::new(), &mut known)
     }
@@ -1298,7 +1357,10 @@ impl<'a> Tracer<'a> {
         let (Some(at), Some(lanes)) = (self.at.get(), self.lanes) else {
             return t;
         };
-        let mut known = vec![(lanes.reach[at], true)];
+        let mut known = vec![(lanes.reach[at.0], true)];
+        if let Some(guard) = lanes.guards[at.0][at.1] {
+            known.push((guard, true));
+        }
         for _ in 0..MAX_JOINS {
             let Term::Value(v) = t else { break };
             let Some((block, i)) = self.phis[v.0 as usize] else {
@@ -1485,46 +1547,6 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// The words of a buffer descriptor that `words` makes raw, as the
-    /// FidelityFX upscaler's compiler does before byte accesses: the stride
-    /// (dword 1 bits 16-29) cleared, the record count times max(stride, 1),
-    /// out-of-bounds checking by bytes (dword 3 bits 28-29 set). The bounds
-    /// are then the view's size in bytes either way.
-    fn made_raw(&self, words: &[Term]) -> Option<[Term; 4]> {
-        let [w0, Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
-            return None;
-        };
-        // `x op c` with `c` either side.
-        let with = |v: Value, name: &str, c: u32| match self.sop2(v, &[name])?.1 {
-            [x, Term::Const(k)] | [Term::Const(k), x] if k == c => Some(x),
-            _ => None,
-        };
-        let d1 = with(w1, "s_and_b32", 0xC000_FFFF)?;
-        let Term::Value(m3) = with(w3, "s_or_b32", 0x3000_0000)? else {
-            return None;
-        };
-        let d3 = with(m3, "s_and_b32", 0xCFFF_FFFF)?;
-        let [a, b] = self.sop2(w2, &["s_mul_i32"])?.1;
-        let max = |t: Term| match t {
-            Term::Value(s) => with(s, "s_max_u32", 1),
-            Term::Const(_) => None,
-        };
-        let (d2, field) = match (max(a), max(b)) {
-            (_, Some(f)) => (a, f),
-            (Some(f), None) => (b, f),
-            (None, None) => return None,
-        };
-        let Term::Value(field) = field else {
-            return None;
-        };
-        // s_bfe_u32: offset 16, width 14.
-        let (_, [x, Term::Const(0x000E_0010)]) = self.sop2(field, &["s_bfe_u32"])? else {
-            return None;
-        };
-        (x == d1).then_some([w0, d1, d2, d3])
-    }
-
-
     /// For a `v_readfirstlane_b32` result: the VGPR value it reads.
     fn first_lane_source(&self, v: Value) -> Option<Value> {
         let inst = self.def(v)?;
@@ -1558,7 +1580,11 @@ impl<'a> Tracer<'a> {
         self.read_first_lane.set(true);
         let address = self.smem_address(inst, base, *offset, soffset);
         self.read_first_lane.set(false);
-        match self.origin(address.ok()?.dynamic?) {
+        let address = address.ok()?;
+        if address.dynamic2.is_some() {
+            return None;
+        }
+        match self.origin(address.dynamic?) {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
@@ -1768,7 +1794,7 @@ impl<'a> Tracer<'a> {
             self.runs(site, known)?;
             let a = address(site)?;
             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
+            if (a.param, a.dynamic, a.dynamic2) != (a0.param, a0.dynamic, a0.dynamic2)
                 || a.offset.wrapping_add(4 * dword as u32) != want
             {
                 return Err("a descriptor read from the first lane of loads that do not line up");
@@ -2093,7 +2119,8 @@ impl<'a> Tracer<'a> {
                 } else {
                     continue;
                 };
-                let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
+                let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1)))
+                else {
                     continue;
                 };
                 if meet(&[reach, (selected, true), (matched, false)]) {
@@ -2308,41 +2335,73 @@ impl<'a> Tracer<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Moved {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moved {
     Const(u32),
     Value(Value),
+}
+
+/// A lane read or write with no modifier: the whole dword, as it is.
+fn plain_lane(v: &crate::gfx10::Valu) -> bool {
+    v.abs == 0
+        && v.neg == 0
+        && v.opsel == 0
+        && !v.clamp
+        && v.omod == 0
+        && v.sdwa.is_none()
+        && v.dpp.is_none()
 }
 
 impl Tracer<'_> {
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
-    fn restored(&self, inst: &Inst) -> Option<Moved> {
+    ///
+    /// With `block` (`VICTORY_WAVE32_NVIDIA=1`): only a save in that same block, found
+    /// through plain lane writes of lanes the wave has, whatever else the VGPR is used for.
+    fn restored(&self, inst: &Inst, block: Option<usize>) -> Option<Moved> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
-        if inst.name() != "v_readlane_b32" {
+        if inst.name() != "v_readlane_b32" || block.is_some() && !plain_lane(v) {
             return None;
         }
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, &mut Vec::new())
+        let lane = lane_of(lane)?;
+        if block.is_some() && lane >= self.lanes_in_wave() {
+            return None;
+        }
+        self.spilled(inst.read(Reg::V(reg))?, lane, block, &mut Vec::new())
             .ok()
             .flatten()
     }
 
+    /// The lanes of a console wave of this program.
+    fn lanes_in_wave(&self) -> u32 {
+        if self.p.wave64 { 64 } else { 32 }
+    }
+
     /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a phi in
     /// `seen` (already being resolved), `Err` if not a spilled SGPR.
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Moved>, ()> {
+    fn spilled(
+        &self,
+        v: Value,
+        lane: u32,
+        block: Option<usize>,
+        seen: &mut Vec<Value>,
+    ) -> Result<Option<Moved>, ()> {
         if let Some((b, i)) = self.phis[v.0 as usize] {
+            if block.is_some() {
+                return Err(());
+            }
             if seen.contains(&v) {
                 return Ok(None);
             }
             seen.push(v);
             let mut found = None;
             for &a in &self.p.blocks[b].phis[i].args {
-                if let Some(m) = self.spilled(a, lane, seen)? {
+                if let Some(m) = self.spilled(a, lane, block, seen)? {
                     if found.is_some_and(|f| f != m) {
                         return Err(());
                     }
@@ -2351,18 +2410,26 @@ impl Tracer<'_> {
             }
             return Ok(found);
         }
-        let inst = self.def(v).ok_or(())?;
+        let site = self.defs[v.0 as usize].ok_or(())?;
+        if block.is_some_and(|b| site.0 != b) {
+            return Err(());
+        }
+        let inst = self.inst(site);
         let Fields::Valu(w) = &inst.fields else {
             return Err(());
         };
         let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
             return Err(());
         };
-        if inst.name() != "v_writelane_b32" {
+        if inst.name() != "v_writelane_b32" || block.is_some() && !plain_lane(w) {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
-            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+        let written = lane_of(*at).ok_or(())?;
+        if block.is_some() && written >= self.lanes_in_wave() {
+            return Err(());
+        }
+        if written != lane {
+            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, block, seen);
         }
         match *value {
             Operand::Scalar { code, .. } if code != NULL => {
@@ -2394,14 +2461,22 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if inst.name() == "s_movk_i32" {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
-    // A mask of S0 bits from bit S1, as the upscaler's compiler makes an
-    // immediate sampler's word.
-    if let ("s_bfm_b32", 0, [Operand::Const(w), Operand::Const(at)]) = (inst.name(), k, &src[..]) {
-        let (w, at) = (inline(*w)? & 31, inline(*at)? & 31);
-        return Some(Moved::Const(((1u32 << w) - 1) << at));
+    // s_bfm_b32 d, width, offset: `width` ones from bit `offset` (the
+    // console compiler builds sampler words this way).
+    if inst.name() == "s_bfm_b32" {
+        let constant = |o: &Operand| match *o {
+            Operand::Const(c) => inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let width = constant(src.first()?)? & 31;
+        let offset = constant(src.get(1)?)? & 31;
+        return Some(Moved::Const(((1u32 << width) - 1) << offset));
     }
     let src = src.first()?;
     match (inst.name(), *src) {
+        // A 32-bit literal of a 64-bit integer move is zero-extended.
+        ("s_mov_b64", Operand::Literal(x)) => Some(Moved::Const(if k == 0 { x } else { 0 })),
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
             inst.read(Reg::S(code + k as u8)).map(Moved::Value)
         }
@@ -2412,11 +2487,6 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         // that has no inline form; fold more if descriptors need it.
         ("s_brev_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(x.reverse_bits())),
         ("s_not_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(!x)),
-        // shortcut: a literal below 2^31, whose high dword is 0 whether the
-        // hardware extends it with zeros or with its sign.
-        ("s_mov_b64", Operand::Literal(x)) if x >> 31 == 0 => {
-            Some(Moved::Const(if k == 0 { x } else { 0 }))
-        }
         // 64-bit inline integers are sign-extended.
         ("s_mov_b64", Operand::Const(c @ 128..=208)) => {
             let low = inline(c)?;
@@ -2483,6 +2553,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            dynamic2: None,
         }
     }
 
@@ -2627,94 +2698,6 @@ pub(crate) mod tests {
         assert_eq!(r.scalar, [((0, 3), at(0, 0x20))]);
     }
 
-    /// A VGPR a wave reduction used is free again after it: from the first
-    /// save on it holds parked scalars alone (an upscaler program parks a
-    /// constant buffer's descriptor that way).
-    #[test]
-    fn a_vgpr_used_before_holds_spilled_sgprs_from_its_first_save() {
-        let before = [
-            0x7E00_0281, // v_mov_b32 v0, 1
-            0x7E02_0300, // v_mov_b32 v1, v0
-        ];
-        let park = [
-            0xD761_0000,
-            0x0001_0609, // v_writelane_b32 v0, s9, 3
-            0xD760_0002,
-            0x0001_0700, // v_readlane_b32 s2, v0, 3
-            0xBE83_0380, // s_mov_b32 s3, 0
-        ];
-        let load = [
-            0xF40C_0001,
-            0xFA00_0020, // s_load_dwordx8 s[0:7], s[2:3], 0x20
-            S_ENDPGM,
-        ];
-        let words = [&before[..], &park, &load].concat();
-        let r = track_words(&words, &[param(Table, 9, 1)], HwStage::Ps);
-        assert_eq!(r.scalar, [((0, 5), at(0, 0x20))]);
-        // Still lane reads: a lane restored before it is saved, and a
-        // register with an ordinary use after the first save.
-        let restored_first = [&before[..], &park[2..4], &park[..2], &load].concat();
-        let used_after = [&before[..], &park, &before[1..], &load].concat();
-        for words in [restored_first, used_after] {
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let p = crate::ir::build(&code, true, 8).unwrap();
-            let insts = p.blocks.iter().flat_map(|b| &b.insts);
-            assert_eq!(insts.filter(|i| i.name() == "v_readlane_b32").count(), 1);
-        }
-    }
-
-    /// Two lanes hold a pair (a lane mask, say) and later one of them a
-    /// scalar, as in a water volume program that parks more than the lanes
-    /// of one VGPR hold: the pair still moves as one.
-    #[test]
-    fn a_lane_spilled_to_again_later_does_not_split_an_earlier_pair() {
-        let pair = [
-            0xD761_0000u32,
-            0x0001_0004, // v_writelane_b32 v0, s4, 0
-            0xD761_0000,
-            0x0001_0205, // v_writelane_b32 v0, s5, 1
-            0xBE84_0380, // s_mov_b32 s4, 0
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xD760_0004,
-            0x0001_0100, // v_readlane_b32 s4, v0, 0
-            0xD760_0005,
-            0x0001_0300, // v_readlane_b32 s5, v0, 1
-        ];
-        let scalar = [
-            0xD761_0000u32,
-            0x0001_0006, // v_writelane_b32 v0, s6, 0
-            0xBE86_0380, // s_mov_b32 s6, 0
-            0xD760_0006,
-            0x0001_0100, // v_readlane_b32 s6, v0, 0
-            S_ENDPGM,
-        ];
-        let moves = |words: &[u32]| {
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let p = crate::ir::build(&code, true, 8).unwrap();
-            let names: Vec<_> = p.blocks[0].insts.iter().map(|i| i.name()).collect();
-            assert!(!names.iter().any(|n| n.contains("lane")));
-            names.iter().filter(|n| **n == "s_mov_b64").count()
-        };
-        assert_eq!(moves(&[&pair[..], &scalar].concat()), 2);
-        // A restore both saves reach keeps the lane one scalar.
-        let joined = [
-            &pair[..4],
-            &[0xBF84_0002], // s_cbranch_scc0 past the second save
-            &scalar[..2],
-            &pair[4..],
-            &scalar[2..],
-        ]
-        .concat();
-        assert_eq!(moves_anywhere(&joined), 0);
-    }
-
-    fn moves_anywhere(words: &[u32]) -> usize {
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = crate::ir::build(&code, true, 8).unwrap();
-        let insts = p.blocks.iter().flat_map(|b| &b.insts);
-        insts.filter(|i| i.name() == "s_mov_b64").count()
-    }
-
     #[test]
     fn descriptors_joined_by_control_flow_are_traced_per_edge() {
         let r = track_words(
@@ -2786,7 +2769,10 @@ pub(crate) mod tests {
         assert_eq!(r.scalar.len(), 1);
         let a = r.scalar[0].1;
         assert_eq!((a.param, a.offset), (CODE, 0));
-        assert!(a.dynamic.is_some(), "the join is the computed term, the byte in the code");
+        assert!(
+            a.dynamic.is_some(),
+            "the join is the computed term, the byte in the code"
+        );
     }
 
     /// An address into a table in the code computed per lane and taken from
@@ -2924,76 +2910,6 @@ pub(crate) mod tests {
         );
         assert_eq!(r.scalar, [((0, 2), at(0, 0)), ((0, 3), at(0, 0x10))]);
     }
-
-    /// The FidelityFX upscaler's byte accesses make a loaded buffer
-    /// descriptor raw first (stride cleared, records times stride, bounds
-    /// in bytes): the access reads the loaded descriptor. Any other change
-    /// still fails.
-    #[test]
-    fn a_descriptor_made_raw_is_the_loaded_one() {
-        let words = |mask: u32| -> Vec<u8> {
-            [
-                0xBE88_0304, // s_mov_b32 s8, s4
-                0xBE89_0380, // s_mov_b32 s9, 0
-                0xF408_0204,
-                0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
-                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-                0x938C_FF09,
-                0x000E_0010, // s_bfe_u32 s12, s9, 0x000e0010
-                0x848C_810C, // s_max_u32 s12, s12, 1
-                0x8709_FF09,
-                mask, // s_and_b32 s9, s9, mask
-                0x870B_FF0B,
-                0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
-                0x930A_0C0A, // s_mul_i32 s10, s10, s12
-                0x880B_FF0B,
-                0x3000_0000, // s_or_b32 s11, s11, 0x30000000
-                0xE078_1000,
-                0x8002_0007, // buffer_store_dwordx4 v[0:3], v7, s[8:11], 0 offen
-                S_ENDPGM,
-            ]
-            .iter()
-            .flat_map(|w: &u32| w.to_le_bytes())
-            .collect()
-        };
-        let run = |mask| {
-            let p = crate::ir::build(&words(mask), false, 256).unwrap();
-            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
-        };
-        assert!(run(0xC000_FFFF).is_ok());
-        assert_eq!(
-            run(0xC000_FFFE).unwrap_err(),
-            ShaderError::Unsupported {
-                offset: 0x3c,
-                what: "a descriptor changed after loading"
-            }
-        );
-    }
-
-    /// Immediate sampler words the upscaler's compiler makes with a bit
-    /// mask and a 64-bit move of a literal.
-    #[test]
-    fn sampler_words_from_bit_masks_and_wide_literals_are_constants() {
-        let code: Vec<u8> = [
-            0xB010_3092, // s_movk_i32 s16, 0x3092
-            0x9211_8C8C, // s_bfm_b32 s17, 12, 12
-            0xBE92_04FF,
-            0x1850_0000, // s_mov_b64 s[18:19], 0x18500000
-            S_ENDPGM,
-        ]
-        .iter()
-        .flat_map(|w: &u32| w.to_le_bytes())
-        .collect();
-        let p = crate::ir::build(&code, false, 256).unwrap();
-        let layout = [param(Table, 4, 1)];
-        let t = Tracer::new(&p, &layout, HwStage::Cs, None).unwrap();
-        let block = &p.blocks[0];
-        let value = |n: usize, k: usize| t.origin(block.insts[n].writes[k].1);
-        assert_eq!(value(1, 0), Term::Const(0x00FF_F000));
-        assert_eq!(value(2, 0), Term::Const(0x1850_0000));
-        assert_eq!(value(2, 1), Term::Const(0));
-    }
-
 
     #[test]
     fn a_selection_that_mixes_two_descriptors_fails() {
@@ -3347,6 +3263,37 @@ pub(crate) mod tests {
         };
         let (_, address) = r.scalar.iter().find(|s| s.0 == load).unwrap();
         assert!(address.dynamic.is_some(), "{address:?}");
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// Same `v_cmpx_eq_u32` + `s_andn2_wrexec_b32` waterfall entered with a
+    /// narrowed EXEC (without an `s_cbranch_execz` skip, so both EXEC and the
+    /// saved-mask SGPR become loop phis): the two phis hold the same mask on
+    /// every iteration, so the waterfall proves and collapses.
+    #[test]
+    fn a_masked_wrexec_waterfall_over_a_first_lane_offset_is_one() {
+        let mut words = WATERFALL_INDEXED_WAVE32.to_vec();
+        // Narrow EXEC to lanes < 20 right before `s_mov_b32 s23, exec_lo`
+        // (index 14), without a skip branch, forcing EXEC and s21 to be loop
+        // phis rather than Bool::TRUE.
+        words.insert(14, 0x7DA8_0094); // v_cmpx_gt_u32 exec_lo, 20, v0
+        let old = crate::emit::TEST_COLLAPSE.replace(Some(false));
+        let off = waterfall(&words, false).unwrap();
+        crate::emit::TEST_COLLAPSE.set(Some(true));
+        let r = waterfall(&words, false);
+        crate::emit::TEST_COLLAPSE.set(old);
+        assert!(off.waterfall.compares.is_empty(), "VICTORY_WAVE_COLLAPSE off: no waterfall");
+        let r = r.unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
         assert_eq!(r.waterfall.compares.len(), 1);
         assert_eq!(r.waterfall.reads.len(), 1);
         assert_eq!(r.waterfall.loads, [load]);
@@ -4076,5 +4023,136 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    /// A VGPR with ordinary vector uses still holds a spilled SGPR between its save and its
+    /// restore in one block (an upscaler program parks a descriptor that way): the restore
+    /// is found with `VICTORY_WAVE32_NVIDIA=1` only.
+    #[test]
+    fn a_lane_restored_in_the_block_of_its_save_is_found_only_with_the_switch() {
+        let before = [
+            0x7E00_0281u32, // v_mov_b32 v0, 1
+            0x7E02_0300,    // v_mov_b32 v1, v0
+        ];
+        let park = [
+            0xD761_0000,
+            0x0001_0609, // v_writelane_b32 v0, s9, 3
+            0xD760_0002,
+            0x0001_0700, // v_readlane_b32 s2, v0, 3
+            0xBE83_0380, // s_mov_b32 s3, 0
+        ];
+        let load = [
+            0xF40C_0001,
+            0xFA00_0020, // s_load_dwordx8 s[0:7], s[2:3], 0x20
+            S_ENDPGM,
+        ];
+        let words = [&before[..], &park, &load].concat();
+        let layout = [param(Table, 9, 1)];
+        let off = crate::emit::nvidia::with(false, || track_words(&words, &layout, HwStage::Ps));
+        assert!(off.restored_lanes.is_empty());
+        let on = crate::emit::nvidia::with(true, || track_words(&words, &layout, HwStage::Ps));
+        // one entry: the read of lane 3, giving the saved SGPR
+        assert_eq!(on.restored_lanes.len(), 1, "{:?}", on.restored_lanes);
+        assert!(matches!(
+            on.restored_lanes.values().next(),
+            Some(Moved::Value(_))
+        ));
+        // The tracing of the loads is the one it was
+        assert_eq!(on.scalar, off.scalar);
+    }
+
+    #[test]
+    fn a_guarded_access_excludes_dead_lane_edges_at_a_join() {
+        // Lanes failing `v_cmp_gt_u32` clear EXEC and take `s_cbranch_execz`
+        // directly to the join block without initializing the immediate
+        // sampler `s[8:11]`. The join's `image_sample_lz` is guarded by EXEC,
+        // so only the arm where `s[8:11]` was built can execute it.
+        let code: Vec<u8> = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+            0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+            0xBF88_0004, // s_cbranch_execz -> join (skips 4 dwords)
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xF09C_0F08,
+            0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let structured = lanes(&p).expect("structured form");
+        assert!(
+            structured.guards[2][0].is_some(),
+            "join access must carry an EXEC guard"
+        );
+        let r = track(&p, &[param(Table, 0, 1)], HwStage::Cs, Some(&structured)).unwrap();
+        assert!(
+            r.descriptors
+                .iter()
+                .any(|d| d.role == Role::Sampler && d.source == Source::Constant(vec![0; 4])),
+            "guarded join should resolve the immediate sampler from the live arm: {:?}",
+            r.descriptors
+        );
+    }
+
+    fn with_addr_two_terms<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let prev = TEST_ADDR_TWO_TERMS.with(|c| c.replace(Some(on)));
+        let r = f();
+        TEST_ADDR_TWO_TERMS.with(|c| c.set(prev));
+        r
+    }
+
+    #[test]
+    fn address_with_two_computed_terms_is_gated_by_switch() {
+        // s_lshl_b32 s4, s1, 5        (computed base index from root const s1)
+        // s_add_u32 s2, s0, s4        (table base s0 + computed index)
+        // s_mov_b32 s3, 0
+        // s_lshl_b32 s5, s6, 2        (second computed offset from root const s6)
+        // s_load_dwordx4 s[8:11], s[2:3], s5 offset:0x10
+        // s_endpgm
+        let words: &[u32] = &[
+            0x8E84_8501, // s_lshl_b32 s4, s1, 5
+            0x8002_0400, // s_add_u32 s2, s0, s4
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0x8E85_8206, // s_lshl_b32 s5, s6, 2
+            0xF408_0201,
+            0x0A00_0010, // s_load_dwordx4 s[8:11], s[2:3], s5 offset:0x10
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [
+            param(Table, 0, 1),
+            param(Constants, 1, 1),
+            param(Constants, 6, 1),
+        ];
+        // OFF: refused with exact message.
+        let err = with_addr_two_terms(false, || track(&p, &layout, HwStage::Cs, None))
+            .expect_err("default off must refuse two computed terms");
+        assert!(
+            matches!(err, ShaderError::Unsupported { what, .. } if what == "an address with two computed terms"),
+            "unexpected error: {err:?}"
+        );
+        // ON: tracked with both dynamic and dynamic2, and root_indexed_view stays empty.
+        let r = with_addr_two_terms(true, || track(&p, &layout, HwStage::Cs, None))
+            .expect("VICTORY_ADDR_TWO_TERMS=1 must accept two computed terms");
+        assert_eq!(r.scalar.len(), 1);
+        let a = r.scalar[0].1;
+        assert_eq!(a.param, 0);
+        assert_eq!(a.offset, 0x10);
+        assert!(a.dynamic.is_some());
+        assert!(a.dynamic2.is_some());
+        assert_ne!(a.dynamic, a.dynamic2);
+        assert!(r.root_indexed_views.is_empty());
     }
 }

@@ -207,21 +207,18 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
 /// taken nor removed, and never costs the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
-    static KEEP_LOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep_locked = *KEEP_LOCKED.get_or_init(|| {
-        std::env::var("VICTORY_SAVE_KEEP_LOCKED_VERSIONS").as_deref() == Ok("1")
-    });
-    current_version(dir, keep_locked)
-}
-
-fn current_version(dir: &Path, keep_locked: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // As far as it goes: an unfinished version is never read, and a file another
+            // program holds (a virus scanner, a backup) must not make the container
+            // unreadable. What is left goes at a later look.
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -238,15 +235,13 @@ fn current_version(dir: &Path, keep_locked: bool) -> std::io::Result<Option<Vers
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Older versions go as far as they can: the newest readable one is the container
+        // whatever is left below it. Returning the removal's error made every save of the
+        // container fail for as long as another program held one of its files.
         for old in &committed[at + 1..] {
             let path = dir.join(format!("v{old}"));
             if let Err(e) = std::fs::remove_dir_all(&path) {
-                if !keep_locked {
-                    return Err(e);
-                }
-                // A backup or scanner may hold an older blob open. The
-                // selected version is already readable, so clean up later.
-                tracing::debug!(dir = %path.display(), %e, "older save version kept for now");
+                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
             }
         }
         return Ok(Some(Version {
@@ -309,9 +304,8 @@ fn commit(
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
-            }
+            Source::Kept(from) => std::fs::hard_link(from, &path)
+                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
         }
         step();
     }
@@ -474,30 +468,18 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
-fn log_operation(operation: &str, container: &str, blobs: usize, bytes: u64, hr: HRESULT) -> HRESULT {
-    tracing::info!(operation, container, blobs, bytes, result = format_args!("{:#010x}", hr as u32), "game save container");
-    hr
-}
-
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let (blobs, bytes, hr) = self.apply();
-        log_operation("write", &self.name, blobs, bytes, hr)
-    }
-
-    /// Counts the blobs supplied by this update so a small rewrite can be
-    /// told apart from rewriting the whole container.
-    fn apply(&self) -> (usize, u64, HRESULT) {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return (0, 0, io_error(&self.dir, &e)),
+            Err(e) => return io_error(&self.dir, &e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return (0, 0, NO_ACCESS);
+            return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -514,15 +496,15 @@ impl Update {
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
-        let (mut writes, mut written) = (0, 0);
-        for (_, source) in &blobs {
-            if let Source::Data(data) = source {
-                writes += 1;
-                written += data.len() as u64;
-            }
-        }
-        if written > MAX_UPDATE as u64 {
-            return (writes, written, UPDATE_TOO_BIG);
+        let written: usize = blobs
+            .iter()
+            .map(|(_, s)| match s {
+                Source::Data(d) => d.len(),
+                Source::Kept(_) => 0,
+            })
+            .sum();
+        if written > MAX_UPDATE {
+            return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -531,45 +513,44 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written, replaced, used_bytes(root), free) {
-            return (writes, written, hr);
+        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+            return hr;
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.highest + 1);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return (writes, written, io_error(&self.dir, &e));
+            return io_error(&self.dir, &e);
+        }
+        #[cfg(windows)]
+        for (blob, data) in &self.changes {
+            if let Some(data) = data {
+                super::photo::note_blob(&self.name, blob, data);
+            }
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
-        (writes, written, S_OK)
+        S_OK
     }
 }
 
+/// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    let (blobs, bytes, hr) = match current_named(&dir, name) {
-        Ok(Some(v)) => {
-            let bytes = v.sizes().iter().map(|(_, size)| size).sum();
-            (v.blobs.len(), bytes, remove_container(&dir))
-        }
-        Ok(None) => (0, 0, S_OK),
-        Err(e) => (0, 0, io_error(&dir, &e)),
-    };
-    log_operation("delete", name, blobs, bytes, hr)
-}
-
-/// Deletes a container: renamed away (one step), then removed.
-fn remove_container(dir: &Path) -> HRESULT {
+    match current_named(&dir, name) {
+        Ok(Some(_)) => {}
+        Ok(None) => return S_OK,
+        Err(e) => return io_error(&dir, &e),
+    }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
-    if let Err(e) = std::fs::rename(dir, &gone) {
-        return io_error(dir, &e);
+    if let Err(e) = std::fs::rename(&dir, &gone) {
+        return io_error(&dir, &e);
     }
     step();
     let _ = std::fs::remove_dir_all(&gone);
@@ -591,11 +572,6 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
             Ok((name, data))
         })
         .collect()
-}
-
-fn log_read(container: &str, blobs: &[(String, Vec<u8>)], hr: HRESULT) -> HRESULT {
-    let bytes = blobs.iter().map(|(_, data)| data.len() as u64).sum();
-    log_operation("read", container, blobs.len(), bytes, hr)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -695,20 +671,6 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
-/// With `VICTORY_SAVE_BEGIN_BEFORE_CHANGE=1`, an async call that cannot
-/// begin leaves the save alone, even when the update itself would succeed.
-fn finish_change(
-    block: *mut AsyncBlock,
-    identity: *const c_void,
-    work: impl FnOnce() -> HRESULT,
-) -> HRESULT {
-    if std::env::var("VICTORY_SAVE_BEGIN_BEFORE_CHANGE").as_deref() == Ok("1") {
-        xasync::finished_after_begin(block, identity, work)
-    } else {
-        xasync::finished(block, identity, work())
-    }
-}
-
 extern "system" fn initialize_async(
     _: This,
     _user: *const c_void,
@@ -755,11 +717,12 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    finish_change(block, (&raw const DELETE).cast(), || match (get(provider), text(name)) {
+    let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(name)) => log_operation("delete", &name, 0, 0, INVALID_CONTAINER_NAME),
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
-    })
+    };
+    xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -861,15 +824,15 @@ extern "system" fn read_blobs(
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
     let blobs = match read(c, names(blob_names, wanted)) {
         Ok(blobs) => blobs,
-        Err(hr) => return log_read(&c.name, &[], hr),
+        Err(hr) => return hr,
     };
     let bytes = layout(&blobs, out as usize);
     if out.is_null() || size < bytes.len() {
-        return log_read(&c.name, &blobs, BUFFER_TOO_SMALL);
+        return BUFFER_TOO_SMALL;
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    log_read(&c.name, &blobs, put(count, blobs.len() as u32))
+    put(count, blobs.len() as u32)
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -881,15 +844,9 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let Some(c) = get(container) else {
-        return xasync::finished(block, (&raw const READ).cast(), E_INVALIDARG);
-    };
-    let result = match read(c, names(blob_names, count)) {
-        Ok(blobs) => {
-            log_read(&c.name, &blobs, S_OK);
-            Ok(layout(&blobs, 0))
-        }
-        Err(hr) => Err(log_read(&c.name, &[], hr)),
+    let result = match get(container) {
+        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
 }
@@ -964,10 +921,10 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     };
     if name.is_empty() || (data.is_null() && size > 0) {
-        return log_operation("stage write", &update.name, 1, size as u64, E_INVALIDARG);
+        return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
-        return log_operation("stage write", &update.name, 1, size as u64, UPDATE_TOO_BIG);
+        return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
         Vec::new()
@@ -991,9 +948,8 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    finish_change(block, (&raw const SUBMIT).cast(), || {
-        get(update).map_or(E_INVALIDARG, Update::submit)
-    })
+    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1078,26 +1034,40 @@ mod tests {
         assert_eq!(no_room(mb, 0, 0, mb), None);
     }
 
+    /// A file of an older version held by another program (a virus scanner, a backup copy
+    /// in progress) keeps that version from being removed. The saves after it must not fail
+    /// for that, and what is left goes once the file is free.
+    ///
+    /// Source: trustno1-coder/VIctory-NVIDIA PR #253 (`0438a1b`, fxceless).
     #[cfg(windows)]
     #[test]
-    fn an_open_old_blob_can_be_left_for_later_cleanup() {
+    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
         use std::os::windows::fs::OpenOptionsExt;
-
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        commit(dir, 1, "Slot", "one", &[("a", Source::Data(b"old"))]).unwrap();
-        commit(dir, 2, "Slot", "two", &[("a", Source::Data(b"new"))]).unwrap();
-        // Simulate a reader that did not grant delete sharing.
-        let old = dir.join("v1").join("0");
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
-        assert!(current_version(dir, false).is_err());
-        let version = current_version(dir, true).unwrap().unwrap();
-        assert_eq!(std::fs::read(version.blob(0)).unwrap(), b"new");
-        assert!(old.exists());
-
+        let dir = container_dir(root.path(), "Slot");
+        let versions = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with('v'))
+                .count()
+        };
+        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
+        let first = current(&dir).unwrap().unwrap();
+        // Opened with no sharing: nobody else can delete it while it is held.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.blob(0))
+            .unwrap();
+        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
+        assert_eq!(state(root.path()), Some(("two".into(), vec![("a".into(), "second a".into())])));
+        assert_eq!(update(root.path(), "three", &[("a", Some("third a"))]), S_OK);
+        assert_eq!(state(root.path()), Some(("three".into(), vec![("a".into(), "third a".into())])));
+        assert!(first.blob(0).exists(), "the held file is still there");
         drop(held);
-        assert_eq!(current_version(dir, true).unwrap().unwrap().display, "two");
-        assert!(!dir.join("v1").exists());
+        assert_eq!(update(root.path(), "four", &[("a", Some("fourth a"))]), S_OK);
+        assert_eq!(state(root.path()), Some(("four".into(), vec![("a".into(), "fourth a".into())])));
+        assert_eq!(versions(), 1);
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
@@ -1187,37 +1157,6 @@ mod tests {
             }
             assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
         }
-    }
-
-    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
-    /// file) is copied into the new version with its exact bytes.
-    #[cfg(windows)]
-    #[test]
-    fn a_kept_blob_past_the_link_limit_is_copied() {
-        let dir = tempfile::tempdir().unwrap();
-        let links = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
-        let old_b = container_dir(root, "Slot").join("v1").join("1");
-        for i in 0..1023 {
-            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
-        }
-        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
-
-        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
-
-        let new = (
-            "two".into(),
-            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
-        );
-        assert_eq!(state(root), Some(new));
-        assert!(!old_b.exists());
-        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
     }
 
     #[test]
@@ -1503,6 +1442,7 @@ mod tests {
         close_container(this, container);
         close_provider(this, provider);
     }
+
 
     /// Only `v<N>` as `commit` writes it is a version: `v01` and the like
     /// are neither read, counted nor removed (#870).

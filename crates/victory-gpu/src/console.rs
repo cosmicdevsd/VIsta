@@ -13,16 +13,6 @@ pub enum Console {
 }
 
 impl Console {
-    /// The console's pipe and packer configuration when XOR addressing is
-    /// requested. The equations differ between Series S and Series X.
-    pub fn xor_pipes(self) -> Option<victory_formats::texture::PipeConfig> {
-        use victory_formats::texture::PipeConfig;
-        texture_xor_on().then_some(match self {
-            Self::SeriesX => PipeConfig::Pipes32Packers8,
-            Self::SeriesS => PipeConfig::Pipes8Packers4,
-        })
-    }
-
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S has one range, counted as standard
     /// (7,776 MiB, the published console-mode figure).
@@ -42,12 +32,6 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
         }
     }
-}
-
-/// The opt-in console pipe addressing used by texture layout consumers.
-pub(crate) fn texture_xor_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XOR").is_some_and(|v| v == "1"))
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);

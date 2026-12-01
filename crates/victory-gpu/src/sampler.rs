@@ -27,7 +27,9 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    /// `aniso_point_mip`: the host filters anisotropically with point mips
+    /// ([`aniso_point_mip`]).
+    fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,67 +45,157 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // Anisotropic with point mips where the host has it, as for
+            // static samplers (`victory_shader::emit::StaticSampler`);
+            // else with linear mips, the nearest.
+            0x54 | u32::from(self.mip == 2 || !aniso_point_mip)
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        let min_lod = finite_lod(self.min_lod, 0.0);
-        // Without a mip filter the console clamps sampling to `min_lod`.
-        let max_lod = if self.mip == 0 {
-            min_lod
-        } else {
-            finite_lod(self.max_lod, min_lod).max(min_lod)
-        };
-        D3D12_SAMPLER_DESC {
+        let desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
-            AddressU: address_mode(self.address[0]),
-            AddressV: address_mode(self.address[1]),
-            AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
                 1
             },
-            ComparisonFunc: if reduction == 1 {
-                D3D12_COMPARISON_FUNC(self.compare as i32)
-            } else {
-                D3D12_COMPARISON_FUNC_NEVER
-            },
+            ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
-            MinLOD: min_lod,
-            MaxLOD: max_lod,
+            MinLOD: self.min_lod,
+            // Without a mip filter the console samples mip 0 only.
+            MaxLOD: if self.mip == 0 {
+                self.min_lod
+            } else {
+                self.max_lod
+            },
+        };
+        if clamp_on() { clamped(desc) } else { desc }
+    }
+}
+
+/// Whether console samplers get their values clamped into the host's ranges
+/// (`VICTORY_SAMPLER_CLAMP=1`; off by default, read once).
+fn clamp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SAMPLER_CLAMP")
+            .is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "console samplers clamped into the host's ranges (VICTORY_SAMPLER_CLAMP=1; VItoriaBr #129)"
+            );
+        }
+        on
+    })
+}
+
+/// Console samplers [`clamped`] changed, since the start.
+pub(crate) static SAMPLERS_CLAMPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `desc` with its values in the host's ranges, which the title's words can
+/// leave: NaN or infinite LOD bounds, a maximum LOD below the minimum, a bias
+/// past 16 levels, an address mode the host has no name for, a comparison
+/// function on a sampler that does not compare. (Ported from
+/// uiliannn/VItoriaBr #129, wilu222.) A sampler without a mip filter keeps
+/// its maximum at its minimum (see [`Fields::host`]).
+fn clamped(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let lod = |value: f32, fallback: f32| {
+        if value.is_nan() {
+            fallback
+        } else {
+            value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
+        }
+    };
+    let address = |mode: D3D12_TEXTURE_ADDRESS_MODE| match mode.0 {
+        1..=5 => mode,
+        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    };
+    let min_lod = lod(desc.MinLOD, 0.0);
+    let out = D3D12_SAMPLER_DESC {
+        AddressU: address(desc.AddressU),
+        AddressV: address(desc.AddressV),
+        AddressW: address(desc.AddressW),
+        MipLODBias: if desc.MipLODBias.is_nan() {
+            0.0
+        } else {
+            desc.MipLODBias
+                .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+        },
+        // Only a comparison sampler (reduction 1) reads the function.
+        ComparisonFunc: if (desc.Filter.0 >> 7) & 3 == 1 {
+            desc.ComparisonFunc
+        } else {
+            D3D12_COMPARISON_FUNC_NEVER
+        },
+        MinLOD: min_lod,
+        MaxLOD: lod(desc.MaxLOD, min_lod).max(min_lod),
+        ..desc
+    };
+    if bits(&out) != bits(&desc) {
+        let n = SAMPLERS_CLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(1000) {
+            tracing::info!(
+                clamped = n,
+                from = ?bits(&desc),
+                to = ?bits(&out),
+                "sampler clamp: a console sampler had values outside the host's ranges (VICTORY_SAMPLER_CLAMP)"
+            );
         }
     }
+    out
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
-fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
-    match mode {
-        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
-        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    }
+/// The fields of a sampler description as bits (NaN equal to itself).
+fn bits(d: &D3D12_SAMPLER_DESC) -> [u32; 13] {
+    [
+        d.Filter.0 as u32,
+        d.AddressU.0 as u32,
+        d.AddressV.0 as u32,
+        d.AddressW.0 as u32,
+        d.MipLODBias.to_bits(),
+        d.MaxAnisotropy,
+        d.ComparisonFunc.0 as u32,
+        d.BorderColor[0].to_bits(),
+        d.BorderColor[1].to_bits(),
+        d.BorderColor[2].to_bits(),
+        d.BorderColor[3].to_bits(),
+        d.MinLOD.to_bits(),
+        d.MaxLOD.to_bits(),
+    ]
 }
 
-/// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
-fn finite_lod(value: f32, fallback: f32) -> f32 {
-    if value.is_nan() {
-        fallback
-    } else {
-        value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
-    }
+/// Whether the host GPU filters anisotropically with point mips
+/// (`D3D12_OPTIONS19`, optional): asked once. Older runtimes do not know
+/// the query, which means no.
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
 }
 
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+/// `aniso_point_mip`: as [`aniso_point_mip`] says.
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    crate::gpu_audit::note_sampler_console(words);
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,80 +210,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
-}
-
-
-/// The console's sampler flag bits (`D3D12XBOX_SAMPLER_FLAG_*`, word 0).
-const FLAG_UNNORMALIZED: u32 = 0x1;
-/// Flags the host's sampler cannot express at all: truncated coordinates
-/// (0x2, 0x4), degamma override (0x8), no pre-clamp bias (0x10), no cube
-/// wrap (0x20), the min-mip filter (0x100) and the anisotropy override
-/// (0x200).
-const FLAGS_NO_HOST_EQUIVALENT: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200;
-
-/// Whether sampler flags are honoured where the host can: `VICTORY_SAMPLER_FLAGS=1`.
-/// Default off until measured; with it on, every flag combination a title
-/// creates is also logged once, so a run says which ones matter.
-pub(crate) fn flags_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_FLAGS").is_some_and(|v| v == "1"))
-}
-
-/// The flag word of a console sampler description.
-pub(crate) fn console_flags(words: &[u32; 27]) -> u32 {
-    words[0]
-}
-
-/// Logs a flag combination the first time it is seen.
-pub(crate) fn note_flags(flags: u32) {
-    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&flags) {
-        seen.push(flags);
-        tracing::info!(
-            flags = format_args!("{flags:#x}"),
-            unnormalized = flags & FLAG_UNNORMALIZED != 0,
-            no_host_equivalent = format_args!("{:#x}", flags & FLAGS_NO_HOST_EQUIVALENT),
-            "sampler created with console flags"
-        );
-    }
-}
-
-/// The description in the form the flags need (`D3D12_SAMPLER_DESC2`), when
-/// a flag has a host equivalent: only unnormalized coordinates do. The host
-/// accepts them with point or linear filtering, no mips, no anisotropy and
-/// clamp or border addressing, so the description is cut down to that.
-pub(crate) fn console2(words: &[u32; 27]) -> Option<D3D12_SAMPLER_DESC2> {
-    if console_flags(words) & FLAG_UNNORMALIZED == 0 {
-        return None;
-    }
-    let d = console(words);
-    let edge = |m: D3D12_TEXTURE_ADDRESS_MODE| {
-        if m == D3D12_TEXTURE_ADDRESS_MODE_BORDER {
-            m
-        } else {
-            D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-        }
-    };
-    // Reduction bits stay; the mip bit goes; anisotropy becomes linear.
-    let reduction = d.Filter.0 & 0x180;
-    let xy = if d.Filter.0 & 0x40 != 0 { 0x14 } else { d.Filter.0 & 0x14 };
-    Some(D3D12_SAMPLER_DESC2 {
-        Filter: D3D12_FILTER(reduction | xy),
-        AddressU: edge(d.AddressU),
-        AddressV: edge(d.AddressV),
-        AddressW: edge(d.AddressW),
-        MipLODBias: 0.0,
-        MaxAnisotropy: 1,
-        ComparisonFunc: d.ComparisonFunc,
-        Anonymous: D3D12_SAMPLER_DESC2_0 {
-            FloatBorderColor: d.BorderColor,
-        },
-        MinLOD: 0.0,
-        MaxLOD: 0.0,
-        Flags: D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES,
-    })
+    .host(aniso_point_mip)
 }
 
 #[cfg(test)]
@@ -206,123 +225,159 @@ mod tests {
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[3, 3, 3]);
         w[10] = 1000.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
         assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         assert_eq!(d.MaxLOD, 1000.0);
         // A less-or-equal test makes a comparison sampler; never does not.
         w[16] = 4;
-        assert_eq!(console(&w).Filter.0, 0x85);
-        assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(console(&w, true).Filter.0, 0x85);
+        assert_eq!(
+            console(&w, true).ComparisonFunc,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL
+        );
         w[16] = 1;
-        assert_eq!(console(&w).Filter.0, 0x5);
+        assert_eq!(console(&w, true).Filter.0, 0x5);
     }
 
+    /// Anisotropic samplers keep their mip filter: point mips where the
+    /// host has anisotropic point-mip filtering (as static samplers do),
+    /// linear mips where it has not; comparison and min/max reduction
+    /// stay.
     #[test]
-    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
+    fn anisotropic_samplers_keep_point_mips_where_the_host_can() {
         let mut w = [0u32; 27];
-        w[3] = 0; // mip none
-        w[9] = 3.0f32.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
+        w[1] = 3; // anisotropic bilinear magnification
+        w[2] = 3; // and minification
+        w[13] = 8;
+        for (mip, supported, filter) in [
+            (1, true, 0x54),
+            (1, false, 0x55),
+            (2, true, 0x55),
+            (2, false, 0x55),
+            (0, true, 0x54),
+        ] {
+            w[3] = mip;
+            let d = console(&w, supported);
+            assert_eq!(
+                d.Filter.0, filter,
+                "mip filter {mip}, point-mip support {supported}"
+            );
+            assert_eq!(d.MaxAnisotropy, 8);
+        }
+        w[3] = 1;
+        w[16] = 4; // less or equal: a comparison sampler
+        assert_eq!(console(&w, true).Filter.0, 0xd4);
+        assert_eq!(console(&w, false).Filter.0, 0xd5);
+        w[16] = 0;
+        w[5] = 2; // maximum reduction
+        assert_eq!(console(&w, true).Filter.0, 0x1d4);
+        assert_eq!(console(&w, false).Filter.0, 0x1d5);
+        w[5] = 1; // minimum reduction
+        assert_eq!(console(&w, true).Filter.0, 0x154);
+        assert_eq!(console(&w, false).Filter.0, 0x155);
+    }
 
-        w[9] = f32::NAN.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+    /// The host takes the anisotropic samplers it says it can filter: a
+    /// point-mip one where it has the feature, made in a sampler heap of
+    /// ours, leaves the device as it was. It says which it made (a run
+    /// without a device says it was skipped).
+    #[test]
+    fn the_host_takes_its_anisotropic_samplers() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let supported = aniso_point_mip(&host.device);
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[13]) = (3, 3, 1, 16);
+        w[6..9].copy_from_slice(&[1, 1, 1]);
+        let desc = console(&w, supported);
+        assert_eq!(desc.Filter.0, if supported { 0x54 } else { 0x55 });
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain creation; the slot is the heap's first.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap_desc).unwrap();
+            host.device
+                .CreateSampler(&desc, heap.GetCPUDescriptorHandleForHeapStart());
+            assert!(
+                host.device.GetDeviceRemovedReason().is_ok(),
+                "point-mip support {supported}"
+            );
+        }
+        eprintln!("made an anisotropic sampler, filter {:#x}", desc.Filter.0);
+    }
 
-        w[9] = f32::INFINITY.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
-
+    /// The plain description, then clamped: LOD bounds finite and ordered,
+    /// NaN falling back to 0 (minimum) or the minimum (maximum).
+    #[test]
+    fn clamped_lod_bounds_are_finite_and_ordered() {
+        let mut w = [0u32; 27];
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
-        w[10] = 1.0f32.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
-
+        w[10] = 2.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 2.0), "unclamped: as the title wrote it");
+        let c = clamped(d);
+        assert_eq!((c.MinLOD, c.MaxLOD), (4.0, 4.0));
         w[9] = f32::NAN.to_bits();
-        w[10] = f32::INFINITY.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
-
-        w[9] = 2.5f32.to_bits();
         w[10] = f32::NAN.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
-
+        let d = console(&w, true);
+        assert!(d.MinLOD.is_nan() && d.MaxLOD.is_nan());
+        let c = clamped(d);
+        assert_eq!((c.MinLOD, c.MaxLOD), (0.0, 0.0));
         w[9] = f32::NEG_INFINITY.to_bits();
-        w[10] = f32::NEG_INFINITY.to_bits();
-        let d = console(&w);
-        assert_eq!(
-            (d.MinLOD, d.MaxLOD),
-            (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
-        );
+        w[10] = f32::INFINITY.to_bits();
+        let c = clamped(console(&w, true));
+        assert_eq!((c.MinLOD, c.MaxLOD), (-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
+        // Without a mip filter both are the (clamped) minimum.
+        w[3] = 0;
+        w[9] = 3.0f32.to_bits();
+        w[10] = 8.0f32.to_bits();
+        let c = clamped(console(&w, true));
+        assert_eq!((c.MinLOD, c.MaxLOD), (3.0, 3.0));
+        w[9] = f32::NAN.to_bits();
+        let c = clamped(console(&w, true));
+        assert_eq!((c.MinLOD, c.MaxLOD), (0.0, 0.0));
     }
 
+    /// Bias, address modes and the comparison function land in the host's
+    /// ranges; a sampler already inside them is left as it was.
     #[test]
-    fn bias_address_and_comparison_stay_in_host_bounds() {
+    fn clamped_bias_address_and_comparison_stay_in_host_ranges() {
         let mut w = [0u32; 27];
-        w[6..9].copy_from_slice(&[0, 6, 3]);
-        w[11] = 24.0f32.to_bits();
-        w[16] = 99;
-        let d = console(&w);
-        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
-        assert_eq!(
-            [d.AddressU, d.AddressV, d.AddressW],
-            [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]
-        );
-        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
-
-        w[11] = (-24.0f32).to_bits();
-        w[5] = 1; // minimum reduction
-        w[16] = 4; // less-or-equal, ignored when reduction != 1
-        let d = console(&w);
-        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
-        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
-
+        w[6..9].copy_from_slice(&[3, 3, 3]);
+        let d = console(&w, true);
+        assert_eq!(bits(&clamped(d)), bits(&d), "already in range: unchanged");
+        w[11] = 100.0f32.to_bits();
+        assert_eq!(console(&w, true).MipLODBias, 100.0);
+        assert_eq!(clamped(console(&w, true)).MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+        w[11] = (-100.0f32).to_bits();
+        assert_eq!(clamped(console(&w, true)).MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
         w[11] = f32::NAN.to_bits();
-        w[5] = 0; // plain mode, reduction == 1 from compare == 4
-        w[6..9].copy_from_slice(&[1, 4, 5]);
+        assert_eq!(clamped(console(&w, true)).MipLODBias, 0.0);
+        // Address modes 1..=5 pass; others become clamp.
+        w[6..9].copy_from_slice(&[0, 5, 9]);
+        let c = clamped(console(&w, true));
+        assert_eq!(c.AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(c.AddressV, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(c.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        // A minimum or maximum reduction, or a plain sampler with a host
+        // value past the functions, takes no comparison function.
+        w[5] = 1;
         w[16] = 4;
-        let d = console(&w);
-        assert_eq!(d.MipLODBias, 0.0);
-        assert_eq!(
-            [d.AddressU, d.AddressV, d.AddressW],
-            [
-                D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                D3D12_TEXTURE_ADDRESS_MODE_BORDER,
-                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
-            ]
-        );
-        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
-    }
-}
-
-#[cfg(test)]
-mod flag_tests {
-    use super::*;
-
-    #[test]
-    fn unnormalized_flag_cuts_the_description_down_to_what_the_host_accepts() {
-        let mut w = [0u32; 27];
-        assert!(console2(&w).is_none());
-        w[0] = 0x8; // degamma only: nothing the host can do
-        assert!(console2(&w).is_none());
-        w[0] = 0x1;
-        w[1] = 3; // anisotropic bilinear
-        w[2] = 3;
-        w[3] = 2; // linear mips
-        w[6..9].copy_from_slice(&[1, 2, 3]); // wrap, mirror, clamp
-        w[10] = 12.0f32.to_bits();
-        w[13] = 8;
-        let d = console2(&w).expect("flag 0x1 has a host form");
-        assert_eq!(d.Filter.0, 0x14, "linear minification and magnification, no mips");
-        assert_eq!((d.MinLOD, d.MaxLOD, d.MaxAnisotropy), (0.0, 0.0, 1));
-        assert_eq!(d.AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-        assert_eq!(d.AddressV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-        assert_eq!(d.Flags, D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES);
+        assert_eq!(clamped(console(&w, true)).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+        w[5] = 0;
+        w[16] = 99;
+        assert_eq!(console(&w, true).ComparisonFunc.0, 99);
+        assert_eq!(clamped(console(&w, true)).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+        // A comparison sampler keeps its function.
+        w[16] = 4;
+        assert_eq!(clamped(console(&w, true)).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
     }
 }

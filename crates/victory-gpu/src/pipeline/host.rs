@@ -17,6 +17,12 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[path = "host_launch.rs"]
+mod launch;
+pub(crate) use launch::Launch;
+mod mesh_link;
+mod state_bytes;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -33,136 +39,6 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
-    /// The targets (a bit each) the title made in R9G9B9E5, which have a
-    /// stand-in format here ([`crate::resource::target_format`]). Not part
-    /// of the pipeline's name: the formats in `targets` already are.
-    pub(super) e5_targets: u8,
-}
-
-/// The vertex programs of the title's deferred light volumes: instanced
-/// closed proxies (spot 144 indices, point/capsule/quad 216) drawn additively
-/// into the lighting target with only their front faces (cull back) and the
-/// depth test "greater or equal" (the depth is reversed). The vertex program
-/// does not move a proxy that holds the camera, so such a lamp lights
-/// nothing; the title's separate conservative proxies
-/// (`vs_*_light_proxy_conservative`, cull front, no target) only mark screen
-/// tiles. Hashes in the prison build: VSSpotLight 5d3a25d932263bb7,
-/// VSPointLight 531722868851e35a, VSCapsuleLight ea44aeafa5b7e1aa,
-/// VSQuadLight 39936c25c221af47 (the volumetric `VSSpotLight_13aa26a1` is
-/// not one of them).
-const LIGHT_VOLUMES: [&[u8]; 4] = [
-    b"VSSpotLight_cc280b19",
-    b"VSPointLight_cc280b19",
-    b"VSCapsuleLight_cc280b19",
-    b"VSQuadLight_cc280b19",
-];
-
-/// `VICTORY_LIGHT_VOLUMES`, an experiment on the light volumes
-/// ([`LIGHT_VOLUMES`]); unset (the default) leaves the title's state:
-/// - `inside`: their back faces with the depth test "less or equal" (cull
-///   front), the usual way to draw a volume that may hold the camera: every
-///   surface in front of a proxy's far side is shaded, the lamp's own falloff
-///   bounds it.
-/// - `none`: no culling and no depth test (each covered pixel shaded once
-///   per face: brighter than the title, but nothing a proxy covers is left
-///   out).
-/// - `off`: they write nothing (colour mask 0), to see what they light.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LightVolumes {
-    Inside,
-    Both,
-    Off,
-}
-
-fn light_volumes() -> Option<LightVolumes> {
-    static SET: std::sync::OnceLock<Option<LightVolumes>> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| match std::env::var("VICTORY_LIGHT_VOLUMES").unwrap_or_default().trim() {
-        "inside" => Some(LightVolumes::Inside),
-        "none" => Some(LightVolumes::Both),
-        "off" => Some(LightVolumes::Off),
-        _ => None,
-    })
-}
-
-/// Changes the state of a light volume's pipeline as `VICTORY_LIGHT_VOLUMES`
-/// asks, before the pipeline is made (and named in the library).
-pub(crate) fn adjust_light_volume(shaders: &[Arc<Shader>], g: &mut GraphicsState) {
-    let Some(set) = light_volumes() else { return };
-    let is_volume = shaders.iter().any(|s| {
-        s.stage == "vertex"
-            && LIGHT_VOLUMES
-                .iter()
-                .any(|name| s.container.windows(name.len()).any(|w| w == *name))
-    });
-    if !is_volume {
-        return;
-    }
-    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        tracing::info!(
-            ?shaders,
-            ?set,
-            cull = g.rasterizer.CullMode.0,
-            depth_func = g.depth.DepthFunc.0,
-            depth_clip = g.rasterizer.DepthClipEnable.as_bool(),
-            conservative = g.rasterizer.ConservativeRaster.0,
-            "a light volume's state changed (VICTORY_LIGHT_VOLUMES)"
-        );
-    }
-    match set {
-        LightVolumes::Inside => {
-            g.rasterizer.CullMode = D3D12_CULL_MODE_FRONT;
-            // The title's test turned around: "greater" (nearer, reversed
-            // depth) becomes "less", and the other way.
-            g.depth.DepthFunc = match g.depth.DepthFunc {
-                D3D12_COMPARISON_FUNC_GREATER_EQUAL => D3D12_COMPARISON_FUNC_LESS_EQUAL,
-                D3D12_COMPARISON_FUNC_GREATER => D3D12_COMPARISON_FUNC_LESS,
-                D3D12_COMPARISON_FUNC_LESS_EQUAL => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
-                D3D12_COMPARISON_FUNC_LESS => D3D12_COMPARISON_FUNC_GREATER,
-                other => other,
-            };
-        }
-        LightVolumes::Both => {
-            g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
-            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        }
-        LightVolumes::Off => {
-            for target in &mut g.blend.RenderTarget {
-                target.RenderTargetWriteMask = 0;
-            }
-        }
-    }
-}
-
-impl Clone for GraphicsState {
-    /// A copy whose input elements name its own copies of the names.
-    fn clone(&self) -> Self {
-        let names = self.names.clone();
-        let inputs = self
-            .inputs
-            .iter()
-            .zip(&names)
-            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(name.as_ptr().cast()),
-                ..*e
-            })
-            .collect();
-        GraphicsState {
-            blend: self.blend,
-            sample_mask: self.sample_mask,
-            rasterizer: self.rasterizer,
-            depth: self.depth,
-            depth_bounds: self.depth_bounds,
-            inputs,
-            names,
-            strip_cut: self.strip_cut,
-            topology: self.topology,
-            targets: self.targets,
-            depth_format: self.depth_format,
-            samples: self.samples,
-            e5_targets: self.e5_targets,
-        }
-    }
 }
 
 impl Default for GraphicsState {
@@ -217,102 +93,40 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
-            e5_targets: 0,
         }
     }
 }
 
-/// Integer render target formats: D3D12 cannot blend into them.
-fn integer_format(f: DXGI_FORMAT) -> bool {
-    matches!(
-        f,
-        DXGI_FORMAT_R32G32B32A32_UINT
-            | DXGI_FORMAT_R32G32B32A32_SINT
-            | DXGI_FORMAT_R32G32B32_UINT
-            | DXGI_FORMAT_R32G32B32_SINT
-            | DXGI_FORMAT_R16G16B16A16_UINT
-            | DXGI_FORMAT_R16G16B16A16_SINT
-            | DXGI_FORMAT_R32G32_UINT
-            | DXGI_FORMAT_R32G32_SINT
-            | DXGI_FORMAT_R10G10B10A2_UINT
-            | DXGI_FORMAT_R8G8B8A8_UINT
-            | DXGI_FORMAT_R8G8B8A8_SINT
-            | DXGI_FORMAT_R16G16_UINT
-            | DXGI_FORMAT_R16G16_SINT
-            | DXGI_FORMAT_R32_UINT
-            | DXGI_FORMAT_R32_SINT
-            | DXGI_FORMAT_R8G8_UINT
-            | DXGI_FORMAT_R8G8_SINT
-            | DXGI_FORMAT_R16_UINT
-            | DXGI_FORMAT_R16_SINT
-            | DXGI_FORMAT_R8_UINT
-            | DXGI_FORMAT_R8_SINT
-    )
-}
-
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
-fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
-    let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
-    let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
         }
     }
-    host
-}
-
-/// The targets among `targets` (a bit each) whose blending reads the
-/// destination's alpha (DEST_ALPHA, INV_DEST_ALPHA, SRC_ALPHA_SAT in any of
-/// the four factors). On the title's R9G9B9E5 targets the console reads 1.0
-/// there; the 16-bit float stand-in reads what a shader last wrote, the
-/// R11G11B10 one 1.0 ([`crate::resource::target_format`]).
-fn destination_alpha(blend: &D3D12_BLEND_DESC, targets: u8) -> u8 {
-    let reads = |f: D3D12_BLEND| {
-        matches!(f, D3D12_BLEND_DEST_ALPHA | D3D12_BLEND_INV_DEST_ALPHA | D3D12_BLEND_SRC_ALPHA_SAT)
-    };
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    (0..8)
-        .filter(|&i| targets & (1 << i) != 0)
-        .filter(|&i| {
-            let t = &blend.RenderTarget[if per_target { i } else { 0 }];
-            t.BlendEnable.as_bool()
-                && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha].into_iter().any(reads)
-        })
-        .fold(0, |m, i| m | 1 << i)
 }
 
 impl GraphicsState {
-    /// Whether the draws are a pass over the screen: no vertex input, no
-    /// depth or stencil, a target. Such passes fill tables once; their shaders
-    /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
-    pub(crate) fn screen_pass(&self) -> bool {
-        self.inputs.is_empty()
-            && (self.depth_format == DXGI_FORMAT_UNKNOWN
-                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
-            && self.targets.NumRenderTargets > 0
-            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-    }
-
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -379,14 +193,14 @@ impl GraphicsState {
                 }
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    self.e5_targets = 0;
-                    for (i, f) in self.targets.RTFormats.iter_mut().enumerate() {
-                        if crate::resource::pc_format(f.0 as u32) == 67 {
-                            self.e5_targets |= 1 << i;
-                        }
-                        f.0 = crate::resource::target_format(crate::resource::pc_format(
-                            f.0 as u32,
-                        )) as i32;
+                    self.targets.NumRenderTargets = self.targets.NumRenderTargets.min(8);
+                    let count = self.targets.NumRenderTargets as usize;
+                    for f in &mut self.targets.RTFormats[..count] {
+                        f.0 = crate::resource::target_format(crate::resource::pc_format(f.0 as u32))
+                            as i32;
+                    }
+                    for f in &mut self.targets.RTFormats[count..] {
+                        *f = DXGI_FORMAT_UNKNOWN;
                     }
                 }
                 16 => {
@@ -399,147 +213,6 @@ impl GraphicsState {
         }
     }
 
-    /// The state of a pipeline of device method 0x1c8, from the register
-    /// image and the block of formats and input layout the title passes with
-    /// its linked programs (`victory_shader::native`): the console's own
-    /// registers in place of D3D12's descriptions. `Err` names what the
-    /// host has no equal for, or what the registers do not say.
-    ///
-    /// Blend state is `CB_BLEND<n>_CONTROL` and `CB_COLOR_CONTROL`; a
-    /// target the pixel program does not export to
-    /// (`SPI_SHADER_COL_FORMAT`) is not written. Depth and stencil are
-    /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL` and `DB_STENCILREFMASK`,
-    /// whose places in the image are a guess that decodes sensibly in every
-    /// image seen (`GraphicsRegs`).
-    /// shortcut: the image's rasterizer registers are not identified:
-    /// nothing is culled, and fill, bias and clipping are D3D12's defaults.
-    /// (The pipelines seen draw the interface and full-screen rectangles; a
-    /// pipeline that relied on culling draws its back faces too.)
-    pub(crate) fn linked(
-        regs: &victory_shader::GraphicsRegs,
-        layout: &victory_shader::InputLayout,
-    ) -> Result<GraphicsState, &'static str> {
-        let mut g = GraphicsState::default();
-        // `CB_COLOR_CONTROL`: mode 0 writes no colour, 1 draws; ROP3 0xcc
-        // copies the source.
-        let colour = match (regs.cb_color_control >> 4 & 7, regs.cb_color_control >> 16 & 0xFF) {
-            (0, _) => false,
-            (1, 0xCC) => true,
-            _ => return Err("a colour mode or raster operation that is no plain drawing"),
-        };
-        g.blend.IndependentBlendEnable = true.into();
-        for (i, target) in g.blend.RenderTarget.iter_mut().enumerate() {
-            let exported = regs.col_format >> (4 * i) & 0xF != 0;
-            if !(colour && exported) {
-                target.RenderTargetWriteMask = 0;
-            }
-            // SRCBLEND 0-4, COMB_FCN 5-7, DESTBLEND 8-12, the same for alpha
-            // from bit 16, SEPARATE_ALPHA_BLEND 29, ENABLE 30.
-            let c = regs.blend[i];
-            if c >> 30 & 1 == 0 {
-                continue;
-            }
-            let (src, dest, op) = (blend_factor(c & 0x1F)?, blend_factor(c >> 8 & 0x1F)?, blend_op(c >> 5 & 7)?);
-            let separate = c >> 29 & 1 != 0;
-            let (a_src, a_dest, a_op) = if separate {
-                (blend_factor(c >> 16 & 0x1F)?, blend_factor(c >> 24 & 0x1F)?, blend_op(c >> 21 & 7)?)
-            } else {
-                (src, dest, op)
-            };
-            target.BlendEnable = true.into();
-            (target.SrcBlend, target.DestBlend, target.BlendOp) = (src, dest, op);
-            // (alpha's factor of a colour is its alpha: D3D12 has no other)
-            (target.SrcBlendAlpha, target.DestBlendAlpha, target.BlendOpAlpha) = (alpha_factor(a_src), alpha_factor(a_dest), a_op);
-        }
-        g.sample_mask = layout.sample_mask;
-        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
-
-        // `DB_DEPTH_CONTROL`: STENCIL_ENABLE 0, Z_ENABLE 1, Z_WRITE_ENABLE 2,
-        // DEPTH_BOUNDS_ENABLE 3, ZFUNC 4-6, BACKFACE_ENABLE 7, STENCILFUNC
-        // 8-10, STENCILFUNC_BF 20-22. The compare functions are D3D12's less one.
-        let d = regs.db_depth_control;
-        let func = |n: u32| D3D12_COMPARISON_FUNC((n & 7) as i32 + 1);
-        g.depth.DepthEnable = (d >> 1 & 1 != 0).into();
-        g.depth.DepthWriteMask = if d >> 2 & 1 != 0 {
-            D3D12_DEPTH_WRITE_MASK_ALL
-        } else {
-            D3D12_DEPTH_WRITE_MASK_ZERO
-        };
-        g.depth.DepthFunc = func(d >> 4);
-        g.depth_bounds = d >> 3 & 1 != 0;
-        if d & 1 != 0 {
-            // `DB_STENCILREFMASK`: mask 8-15, write mask 16-23, the value the
-            // adding operations add 24-31. `DB_STENCIL_CONTROL`: fail, pass,
-            // depth-fail, 4 bits each, then the back face's.
-            let [front, back] = regs.db_stencil_ref_mask;
-            let one = |masks: u32| masks >> 24 == 1;
-            let face = |f: u32, ops: u32, adds_one: bool| -> Result<D3D12_DEPTH_STENCILOP_DESC, &'static str> {
-                Ok(D3D12_DEPTH_STENCILOP_DESC {
-                    StencilFailOp: stencil_op(ops & 0xF, adds_one)?,
-                    StencilPassOp: stencil_op(ops >> 4 & 0xF, adds_one)?,
-                    StencilDepthFailOp: stencil_op(ops >> 8 & 0xF, adds_one)?,
-                    StencilFunc: func(f),
-                })
-            };
-            g.depth.StencilEnable = true.into();
-            g.depth.FrontFace = face(d >> 8, regs.db_stencil_control, one(front))?;
-            g.depth.BackFace = if d >> 7 & 1 != 0 {
-                if (front ^ back) & 0x00FF_FF00 != 0 {
-                    return Err("stencil masks that differ between the faces");
-                }
-                face(d >> 20, regs.db_stencil_control >> 12, one(back))?
-            } else {
-                g.depth.FrontFace
-            };
-            g.depth.StencilReadMask = (front >> 8) as u8;
-            g.depth.StencilWriteMask = (front >> 16) as u8;
-        }
-
-        g.names = layout
-            .elements
-            .iter()
-            .map(|e| CString::new(e.name.as_str()))
-            .collect::<Result<_, _>>()
-            .map_err(|_| "an input element's name")?;
-        if layout.elements.iter().any(|e| e.slot >= 32) {
-            return Err("an input slot the host has not");
-        }
-        g.inputs = layout
-            .elements
-            .iter()
-            .zip(&g.names)
-            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(name.as_ptr().cast()),
-                SemanticIndex: e.index,
-                Format: DXGI_FORMAT(crate::resource::pc_format(e.format) as i32),
-                InputSlot: e.slot,
-                AlignedByteOffset: e.offset,
-                InputSlotClass: if e.per_instance {
-                    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
-                } else {
-                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
-                },
-                InstanceDataStepRate: e.step_rate,
-            })
-            .collect();
-        // Points, lines, triangles, and the console's rectangles.
-        if !matches!(i32::from(layout.topology), 1..=3 | RECTANGLES) {
-            return Err("a primitive topology type not seen from this method");
-        }
-        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(layout.topology.into());
-        let targets = usize::from(layout.targets);
-        if targets > 8 {
-            return Err("more render targets than there are");
-        }
-        g.targets.NumRenderTargets = targets as u32;
-        for (to, &format) in g.targets.RTFormats.iter_mut().zip(&layout.target_formats[..targets]) {
-            let format = crate::resource::pc_format(format.into());
-            to.0 = crate::resource::target_format(format) as i32;
-        }
-        g.depth_format = DXGI_FORMAT(crate::resource::pc_format(layout.depth_format.into()) as i32);
-        Ok(g)
-    }
-
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -550,7 +223,12 @@ impl GraphicsState {
             .map(|(e, name)| {
                 format!(
                     "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
                 )
             })
             .collect();
@@ -588,6 +266,16 @@ impl GraphicsState {
         }
     }
 
+    /// (`VICTORY_SCREEN_PIPELINE_WAIT`) Whether it draws a pass over the
+    /// screen: triangles with no vertex input and no depth or stencil test
+    /// (the title's lighting, composition and post passes).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
     /// The vertex buffer slots the input layout reads.
     fn slots(&self) -> u32 {
         self.inputs
@@ -603,19 +291,13 @@ impl GraphicsState {
             .map(|e| {
                 let slot = e.InputSlot.min(31) as usize;
                 let format = e.Format.0 as u32;
-                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                // An appended element starts at the next multiple of
-                // min(4, its size) after the previous one, where D3D12 (and
-                // vkd3d) place it; the host pipeline gets the title's
-                // descriptions, so the offsets read here must match.
                 let offset = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT {
                     next[slot]
-                        .checked_next_multiple_of(bytes.clamp(1, 4))
-                        .unwrap_or(u32::MAX)
                 } else {
                     e.AlignedByteOffset
                 };
-                next[slot] = offset.saturating_add(bytes);
+                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
+                next[slot] = offset + bytes;
                 Input {
                     slot: slot as u32,
                     offset,
@@ -625,77 +307,6 @@ impl GraphicsState {
             })
             .collect()
     }
-}
-
-/// A blend factor of `CB_BLEND<n>_CONTROL` as D3D12's. The console's
-/// 11 and 12 (both sources' alpha) have none.
-fn blend_factor(raw: u32) -> Result<D3D12_BLEND, &'static str> {
-    Ok(match raw {
-        0 => D3D12_BLEND_ZERO,
-        1 => D3D12_BLEND_ONE,
-        2 => D3D12_BLEND_SRC_COLOR,
-        3 => D3D12_BLEND_INV_SRC_COLOR,
-        4 => D3D12_BLEND_SRC_ALPHA,
-        5 => D3D12_BLEND_INV_SRC_ALPHA,
-        6 => D3D12_BLEND_DEST_ALPHA,
-        7 => D3D12_BLEND_INV_DEST_ALPHA,
-        8 => D3D12_BLEND_DEST_COLOR,
-        9 => D3D12_BLEND_INV_DEST_COLOR,
-        10 => D3D12_BLEND_SRC_ALPHA_SAT,
-        13 => D3D12_BLEND_BLEND_FACTOR,
-        14 => D3D12_BLEND_INV_BLEND_FACTOR,
-        15 => D3D12_BLEND_SRC1_COLOR,
-        16 => D3D12_BLEND_INV_SRC1_COLOR,
-        17 => D3D12_BLEND_SRC1_ALPHA,
-        18 => D3D12_BLEND_INV_SRC1_ALPHA,
-        19 => D3D12_BLEND_ALPHA_FACTOR,
-        20 => D3D12_BLEND_INV_ALPHA_FACTOR,
-        _ => return Err("a blend factor the host has not"),
-    })
-}
-
-/// The factor that scales alpha as `factor` scales colour: D3D12 takes no
-/// colour factor for the alpha channel.
-fn alpha_factor(factor: D3D12_BLEND) -> D3D12_BLEND {
-    match factor {
-        D3D12_BLEND_SRC_COLOR => D3D12_BLEND_SRC_ALPHA,
-        D3D12_BLEND_INV_SRC_COLOR => D3D12_BLEND_INV_SRC_ALPHA,
-        D3D12_BLEND_DEST_COLOR => D3D12_BLEND_DEST_ALPHA,
-        D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_INV_DEST_ALPHA,
-        D3D12_BLEND_SRC1_COLOR => D3D12_BLEND_SRC1_ALPHA,
-        D3D12_BLEND_INV_SRC1_COLOR => D3D12_BLEND_INV_SRC1_ALPHA,
-        other => other,
-    }
-}
-
-/// A combine function of `CB_BLEND<n>_CONTROL` as D3D12's.
-fn blend_op(raw: u32) -> Result<D3D12_BLEND_OP, &'static str> {
-    Ok(match raw {
-        0 => D3D12_BLEND_OP_ADD,
-        1 => D3D12_BLEND_OP_SUBTRACT,
-        2 => D3D12_BLEND_OP_MIN,
-        3 => D3D12_BLEND_OP_MAX,
-        4 => D3D12_BLEND_OP_REV_SUBTRACT,
-        _ => return Err("a blend function the host has not"),
-    })
-}
-
-/// A stencil operation of `DB_STENCIL_CONTROL` as D3D12's. The console's
-/// adding operations add a value of their own, the host's one
-/// (`adds_one`: the value is 1); it also sets all bits, replaces with that
-/// value, and combines bitwise, which the host does not.
-fn stencil_op(raw: u32, adds_one: bool) -> Result<D3D12_STENCIL_OP, &'static str> {
-    Ok(match raw {
-        0 => D3D12_STENCIL_OP_KEEP,
-        1 => D3D12_STENCIL_OP_ZERO,
-        3 => D3D12_STENCIL_OP_REPLACE,
-        5 if adds_one => D3D12_STENCIL_OP_INCR_SAT,
-        6 if adds_one => D3D12_STENCIL_OP_DECR_SAT,
-        7 => D3D12_STENCIL_OP_INVERT,
-        8 if adds_one => D3D12_STENCIL_OP_INCR,
-        9 if adds_one => D3D12_STENCIL_OP_DECR,
-        _ => return Err("a stencil operation the host has not"),
-    })
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
@@ -733,10 +344,6 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
-    /// The root parameter of the host's ray-tracing structure, a root SRV
-    /// `t<SLOT_STRUCTURE>`, for a shader whose walks the translation made
-    /// host ray queries (`crate::dxr::query`).
-    pub(crate) structure: Option<u32>,
 }
 
 impl Stage {
@@ -753,8 +360,11 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// Actual library key and declared color formats for opt-in mismatch reports.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) traced_targets: Option<(String, D3D12_RT_FORMAT_ARRAY)>,
     pub(crate) root: ID3D12RootSignature,
-    /// Vertex or mesh, then any pixel and native geometry stages, or compute.
+    /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -763,12 +373,18 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Whether one of the pipeline's stages is a decoration-bake pixel shader
+    /// (`crate::draw::BAKE_PIXEL_SHADERS`).
+    pub(crate) is_bake: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// A mesh pipeline's second host pipeline, with the launch stage
+    /// (`VICTORY_MESH_LAUNCH=1`, `crate::launch`).
+    pub(crate) launch: Option<Launch>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -782,9 +398,49 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The lane bounds in the translated shader's pipeline validation data.
+/// Valid DXIL can still require a wave wider than the device supports.
+fn wave_lanes(dxil: &[u8]) -> Option<[u32; 2]> {
+    let container = victory_shader::Container::parse(dxil).ok()?;
+    let psv = container.part(victory_shader::FourCC::PSV0)?.data;
+    let size = u32::from_le_bytes(psv.get(..4)?.try_into().ok()?) as usize;
+    let info = psv.get(4..)?.get(..size)?;
+    Some([
+        u32::from_le_bytes(info.get(16..20)?.try_into().ok()?),
+        u32::from_le_bytes(info.get(20..24)?.try_into().ok()?),
+    ])
+}
+
+/// Records the translated DXIL digest and declared wave lanes beside the
+/// original shader hash when a host pipeline is refused.
+fn log_refused_stage(shader: &Shader) {
+    if let Some(t) = shader.translated() {
+        let dxil = &t.host.dxil;
+        tracing::warn!(
+            ?shader,
+            host_dxil = %blake3::hash(dxil),
+            wave_lanes = ?wave_lanes(dxil),
+            "translated stage of a refused pipeline"
+        );
+    }
+}
+
 impl HostPipeline {
-    /// A host graphics pipeline with state `g`, or one compute shader.
+    /// A host pipeline for vertex and pixel shaders with the graphics
+    /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        let made = Self::create(shaders, g);
+        if made.is_some() {
+            // `VICTORY_DROP_DXIL=1`: the code was read to make the pipeline and is not needed again.
+            shaders.iter().for_each(|s| s.release_dxil());
+        }
+        if super::drop_dxil_ahead() {
+            shaders.iter().for_each(|s| s.release_dxil_ahead());
+        }
+        made
+    }
+
+    fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -796,21 +452,14 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "geometry" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
         {
             return refuse(
-                "only vertex, geometry, mesh, pixel and compute stages are translated",
+                "only vertex, mesh, pixel and compute stages are translated",
                 shaders,
             );
         }
         let mesh = find("mesh");
-        let geometry = find("geometry");
-        if mesh.is_some() && geometry.is_some() {
-            return refuse("a mesh pipeline with a geometry stage", shaders);
-        }
-        if geometry.is_some() && g.is_some_and(|g| g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
-            return refuse("native geometry needs triangle input topology", shaders);
-        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -821,29 +470,20 @@ impl HostPipeline {
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
-            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            return refuse(
+                "the host GPU has no mesh shaders (or no shader model 6.6)",
+                shaders,
+            );
         }
         for (s, _) in &stages {
             s.translated()?;
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -860,7 +500,6 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                structure: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -898,14 +537,25 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // address and its fault notes, and the host top levels
+                    // (`VICTORY_NATIVE_GLASS`).
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_MEET
+                            || slot == victory_shader::emit::SLOT_LOOP_CAP
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_REMAP
+                            || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
+                            || slot == victory_shader::emit::SLOT_BUFFER_RANGES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_TLAS
+                            || slot == victory_shader::emit::SLOT_TLAS_NEAR
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
+                        && !ours
+                        && bounded_root_srvs()
+                    {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -951,27 +601,14 @@ impl HostPipeline {
                     });
                 }
             }
-            // The host's ray-tracing structure a ray query of the
-            // translation reads (only `VICTORY_RT_QUERY` makes one): ours, a
-            // root descriptor (an acceleration structure has no size to
-            // bound).
-            if crate::dxr::query::asked(t).is_some() {
-                stage.structure = Some(params.len() as u32);
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                            ShaderRegister: u32::from(victory_shader::emit::SLOT_STRUCTURE),
-                            RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                let filter = if !aniso_point_mip_supported && (s.filter & 0x7f) == 0x54 {
+                    s.filter | 1
+                } else {
+                    s.filter
+                };
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -988,26 +625,52 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        // Its static samplers have their places in the driver's table first
-        // (`sampler_order`): the same in every run.
-        super::sampler_order::before(&host.device, &samplers);
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature refused");
-                return None;
+        let is_bake = compute.is_none()
+            && bound
+                .iter()
+                .any(|s| {
+                    crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str())
+                        || crate::bake_name::extra(&s.shader)
+                });
+        // (fxceless/victory-fork b1d777a) The launch stage's parameters after the
+        // translated stages' (five root words); without them if over the limit.
+        let mut launch_roots = (mesh.is_some() && crate::launch::on()).then(|| launch::add_params(&mut params));
+        let made = match (root_signature(&host.device, &params, &samplers, compute.is_some()), launch_roots) {
+            (Err(e), Some([first, ..])) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature refused with the launch stage's parameters: made without");
+                params.truncate(first as usize);
+                launch_roots = None;
+                root_signature(&host.device, &params, &samplers, compute.is_some())
             }
+            (made, _) => made,
         };
-        let code_for = |stage: Option<&Arc<Shader>>| {
-            stage.and_then(|s| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        let (root, root_blob) =
+            match made {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                    return None;
+                }
+            };
+        // Held until the pipeline is made: the descriptions point into them.
+        let mut dxils: Vec<Arc<Vec<u8>>> = stages
+            .iter()
+            .map(|(s, _)| s.dxil())
+            .collect::<Option<_>>()?;
+        // `VICTORY_MESH_LINK=1`: a mesh program past 32 KiB of outputs, linked to its pixel program.
+        if mesh.is_some()
+            && let [(ms, _), (ps, _)] = &stages[..]
+        {
+            dxils = mesh_link::code(mesh_link::on(), dxils, |m, p| mesh_link::linked(ms, m, ps, p));
+        }
+        let code = |i: usize| {
+            dxils.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |d| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: d.as_ptr().cast(),
+                    BytecodeLength: d.len(),
+                }
+            })
         };
-        let code = |i: usize| code_for(stages.get(i).map(|(s, _)| *s));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1016,31 +679,43 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let make = || {
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            };
+            let made = super::oom_retry::retry(make(), make);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    let lanes = stages.first().and_then(|(s, _)| s.translated()).and_then(|t| wave_lanes(&t.host.dxil));
-                    tracing::warn!(error = %e, ?shaders, wave_lanes = ?lanes, "host pipeline refused");
-                    host.log_messages();
+                    // Include the first error from the shared debug queue.
+                    // Another worker may have produced it; correlation is
+                    // best-effort, not proof it belongs to this PSO.
+                    let debug_layer_first_error = host.log_messages();
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        ?debug_layer_first_error,
+                        dxil_bytes = desc.CS.BytecodeLength,
+                        root_parameters = params.len(),
+                        static_samplers = samplers.len(),
+                        "host pipeline refused"
+                    );
+                    log_refused_stage(stages[0].0);
                     return None;
                 }
             };
-            if crate::pipeline::quiet_firsts() {
-                tracing::debug!(?shaders, "host pipeline");
-            } else {
-                tracing::info!(?shaders, "host pipeline");
-            }
+            tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                #[cfg(feature = "diagnostics")]
+                traced_targets: None,
                 pso,
                 root,
                 stages: bound,
@@ -1048,7 +723,9 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                is_bake: false,
                 state: String::new(),
+                launch: None,
             });
         }
         let Some(g) = g else {
@@ -1070,23 +747,6 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
-        // Pipelines whose blending reads the alpha of an R9G9B9E5 target:
-        // the only place, besides a shader sampling it, where the two
-        // stand-ins differ in more than precision. Counted, the first few
-        // named.
-        let reads = destination_alpha(&g.blend, g.e5_targets);
-        if reads != 0 {
-            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if seen <= 4 || seen.is_power_of_two() {
-                tracing::info!(
-                    targets = format_args!("{reads:#04x}"),
-                    pipelines = seen,
-                    ?shaders,
-                    "a pipeline blends with the destination's alpha on an R9G9B9E5 target (the console reads 1.0 there)"
-                );
-            }
-        }
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -1098,23 +758,30 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let make = || mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name);
+            let pso = match super::oom_retry::retry(make(), make) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    // The state too: the shaders alone make a pipeline
+                    // with another state (`victory translate` pairs).
+                    tracing::warn!(error = %e, ?shaders, state = %state, "host mesh pipeline refused");
+                    for (shader, _) in &stages {
+                        log_refused_stage(shader);
+                    }
                     host.log_messages();
                     return None;
                 }
             };
-            if crate::pipeline::quiet_firsts() {
-                tracing::debug!(?shaders, "host mesh pipeline");
-            } else {
-                tracing::info!(?shaders, "host mesh pipeline");
-            }
+            let launch = launch_roots.and_then(|roots| {
+                launch::make(&host.device, &root, &root_blob, code(0), code(1), g, depth_bounds, roots, &shaders)
+            });
+            tracing::info!(?shaders, launched = launch.is_some(), "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                #[cfg(feature = "diagnostics")]
+                traced_targets: crate::draw::rtv_trace::enabled().then_some((name, g.targets)),
                 pso,
                 root,
                 stages: bound,
@@ -1122,7 +789,9 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                is_bake,
+                state: state_summary(g, depth_bounds),
+                launch,
             });
         }
 
@@ -1131,10 +800,9 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if geometry.is_none() && g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+        if g.topology.0 == RECTANGLES {
+            let vs = &dxils[0];
+            match victory_shader::emit::rect_list_gs(vs, dxils.get(1).map(|d| &d[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1143,14 +811,16 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code_for(find("pixel")),
-            GS: rect_gs.as_ref().map_or_else(|| code_for(geometry), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
-            BlendState: host_blend(&g.blend, &g.targets),
+            PS: code(1),
+            GS: rect_gs
+                .as_ref()
+                .map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: gs.as_ptr().cast(),
+                        BytecodeLength: gs.len(),
+                    }
+                }),
+            BlendState: host_blend(g.blend, &g.targets.RTFormats),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -1171,16 +841,21 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC| {
-            let vs = code_bytes(&desc.VS);
-            let ps = code_bytes(&desc.PS);
-            if desc.GS.pShaderBytecode.is_null() {
-                super::library::name("graphics", &root_blob, &[&vs, &ps], &state)
-            } else {
-                let kind = if geometry.is_some() { "graphics geometry" } else { "graphics rectangles" };
-                let gs = code_bytes(&desc.GS);
-                super::library::name(kind, &root_blob, &[&vs, &ps, &gs], &state)
-            }
+        // A pipeline with the geometry stage has a name of its own in the
+        // library; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            None => super::library::name(
+                "graphics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &state,
+            ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1194,28 +869,30 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(&desc));
+        let mut library_key = name(rect_gs.as_ref());
+        let mut made = make(&desc, &library_key);
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
+            tracing::warn!(
+                ?shaders,
+                "host pipeline refused with the rectangle geometry stage"
+            );
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(&desc));
+            library_key = name(None);
+            made = make(&desc, &library_key);
         }
+        let made = super::oom_retry::retry(made, || make(&desc, &library_key));
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                tracing::warn!(error = %e, ?shaders, state = %state, "host pipeline refused");
                 host.log_messages();
                 return None;
             }
         };
-        if crate::pipeline::quiet_firsts() {
-            tracing::debug!(?shaders, "host pipeline");
-        } else {
-            tracing::info!(?shaders, "host pipeline");
-        }
+        tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,
@@ -1230,6 +907,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            #[cfg(feature = "diagnostics")]
+            traced_targets: crate::draw::rtv_trace::enabled().then_some((library_key, g.targets)),
             pso,
             root,
             stages: bound,
@@ -1237,36 +916,44 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            is_bake,
+            state: state_summary(g, depth_bounds),
+            launch: None,
         })
     }
+}
+
+fn state_summary(g: &GraphicsState, depth_bounds: bool) -> String {
+    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        format!(
+            "fail {} depth-fail {} pass {} func {}",
+            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+        )
+    };
+    let bounds = if depth_bounds { " bounds true" } else { "" };
+    format!(
+        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {} bias {} slope {} clamp {} clip {}; blend {} src {} dst {} op {} mask {:#x}",
+        d.DepthEnable.as_bool(),
+        d.DepthWriteMask.0,
+        d.DepthFunc.0,
+        d.StencilEnable.as_bool(),
+        d.StencilReadMask,
+        d.StencilWriteMask,
+        face(&d.FrontFace),
+        face(&d.BackFace),
+        r.CullMode.0,
+        r.FrontCounterClockwise.as_bool(),
+        r.DepthBias,
+        r.SlopeScaledDepthBias,
+        r.DepthBiasClamp,
+        r.DepthClipEnable.as_bool(),
+        b.BlendEnable.as_bool(),
+        b.SrcBlend.0,
+        b.DestBlend.0,
+        b.BlendOp.0,
+        b.RenderTargetWriteMask
+    )
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
@@ -1330,19 +1017,46 @@ fn graphics_depth_bounds_pipeline(
         NumRenderTargets: d.NumRenderTargets,
     };
     let base = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        root: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
         vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
-        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
+        mask: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            d.SampleMask,
+        ),
+        raster: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            d.RasterizerState,
+        ),
         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout),
-        strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, d.IBStripCutValue),
-        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType),
-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
-        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+        input: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            d.InputLayout,
+        ),
+        strip_cut: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+            d.IBStripCutValue,
+        ),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            d.PrimitiveTopologyType,
+        ),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            targets,
+        ),
+        dsv: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            d.DSVFormat,
+        ),
+        samples: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            d.SampleDesc,
+        ),
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
@@ -1393,15 +1107,30 @@ fn mesh_pipeline(
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                root.as_raw(),
+            ),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            blend: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+                host_blend(g.blend, &g.targets.RTFormats),
+            ),
+            mask: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+                g.sample_mask,
+            ),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                g.targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                g.depth_format,
+            ),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
@@ -1412,15 +1141,33 @@ fn mesh_pipeline(
     };
     if depth_bounds {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                root.as_raw(),
+            ),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            blend: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+                host_blend(g.blend, &g.targets.RTFormats),
+            ),
+            mask: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+                g.sample_mask,
+            ),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                g.depth1(),
+            ),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                g.targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                g.depth_format,
+            ),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
@@ -1429,7 +1176,10 @@ fn mesh_pipeline(
         };
         stream_pipeline(device, &mut stream, name)
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+        build(Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+            g.depth,
+        ))
     }
 }
 
@@ -1439,7 +1189,8 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
         return Vec::new();
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+        .to_vec()
 }
 
 fn root_signature(
@@ -1485,27 +1236,11 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        // The host first sees different static samplers in the same order
+        // in every launch (`super::samplers`, VICTORY_SAMPLER_ORDER).
+        super::samplers::before(device, samplers, super::library::dir());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
-}
-
-/// The wave lanes (minimum, maximum) a compute DXIL container asks of the
-/// host in its pipeline state validation part (`PSV0`: after the 16 bytes of
-/// the stage's own information), when it asks for any: a host whose waves
-/// are narrower refuses the pipeline.
-fn wave_lanes(dxil: &[u8]) -> Option<(u32, u32)> {
-    let word = |at: usize| dxil.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let parts = word(28)? as usize;
-    for i in 0..parts {
-        let at = word(32 + 4 * i)? as usize;
-        if dxil.get(at..at + 4)? == b"PSV0" {
-            // part: tag, size; data: the size of the runtime info, then it
-            let info = at + 12;
-            let (min, max) = (word(info + 16)?, word(info + 20)?);
-            return (min != 0 || max != 0).then_some((min, max));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1514,26 +1249,6 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-
-    /// Whether `device` runs on a software adapter (WARP, or the basic render driver of a runner
-    /// without a card): its adapter, found by LUID, is flagged software or is Microsoft's.
-    fn on_warp(device: &ID3D12Device) -> bool {
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
-        };
-        const MICROSOFT: u32 = 0x1414;
-        // SAFETY: plain DXGI and device queries.
-        unsafe {
-            let luid = device.GetAdapterLuid();
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
-                return false;
-            };
-            let Ok(desc) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).and_then(|a| a.GetDesc1()) else {
-                return false;
-            };
-            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == MICROSOFT
-        }
-    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
@@ -1546,6 +1261,30 @@ mod tests {
             t[0] = uint3(0, 1, 2);
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
+
+    /// Source: fxceless/victory-fork #892 (sagouindupm).
+    #[test]
+    fn screen_pass_is_inputless_depthless_triangles() {
+        let mut s = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
+        assert!(s.screen_pass(), "no depth format: a screen pass");
+        s.depth_format = DXGI_FORMAT_D32_FLOAT;
+        s.depth.DepthEnable = true.into();
+        assert!(!s.screen_pass(), "a depth test: not a screen pass");
+        s.depth.DepthEnable = false.into();
+        s.depth.StencilEnable = false.into();
+        assert!(s.screen_pass(), "a depth target with no test: a screen pass");
+        s.depth.StencilEnable = true.into();
+        assert!(!s.screen_pass(), "a stencil test: not a screen pass");
+        s.depth.StencilEnable = false.into();
+        s.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!s.screen_pass(), "vertex input: not a screen pass");
+        s.inputs.clear();
+        s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        assert!(!s.screen_pass(), "lines: not a screen pass");
+    }
 
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
@@ -1607,86 +1346,12 @@ mod tests {
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
         mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name)
+            .expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
         );
-    }
-
-    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
-        let mut t = D3D12_RT_FORMAT_ARRAY {
-            NumRenderTargets: formats.len() as u32,
-            ..Default::default()
-        };
-        t.RTFormats[..formats.len()].copy_from_slice(formats);
-        t
-    }
-
-    fn blending(independent: bool) -> D3D12_BLEND_DESC {
-        let mut b = GraphicsState::default().blend;
-        b.IndependentBlendEnable = independent.into();
-        for t in &mut b.RenderTarget {
-            t.BlendEnable = true.into();
-            t.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-        }
-        b
-    }
-
-    /// Only R9G9B9E5 targets that blend with a factor of the destination's
-    /// alpha are named.
-    #[test]
-    fn destination_alpha_blends_on_e5_targets_are_found() {
-        let mut b = blending(true);
-        assert_eq!(destination_alpha(&b, 0xff), 0);
-        b.RenderTarget[1].DestBlend = D3D12_BLEND_INV_DEST_ALPHA;
-        b.RenderTarget[2].SrcBlendAlpha = D3D12_BLEND_DEST_ALPHA;
-        b.RenderTarget[3].SrcBlend = D3D12_BLEND_SRC_ALPHA_SAT;
-        b.RenderTarget[3].BlendEnable = false.into();
-        assert_eq!(destination_alpha(&b, 0xff), 0b110);
-        assert_eq!(destination_alpha(&b, 0b100), 0b100);
-        assert_eq!(destination_alpha(&b, 0), 0);
-        // One description for every target: the first one's.
-        b.IndependentBlendEnable = false.into();
-        b.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_DEST_ALPHA;
-        assert_eq!(destination_alpha(&b, 0b1010), 0b1010);
-    }
-
-    #[test]
-    fn integer_targets_do_not_blend() {
-        let t = targets(&[
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R8_UINT,
-        ]);
-        for independent in [false, true] {
-            let host = host_blend(&blending(independent), &t);
-            assert!(host.IndependentBlendEnable.as_bool());
-            assert!(host.RenderTarget[0].BlendEnable.as_bool());
-            assert!(host.RenderTarget[1].BlendEnable.as_bool());
-            assert!(!host.RenderTarget[2].BlendEnable.as_bool());
-            // The rest of the target's state is the title's.
-            assert_eq!(host.RenderTarget[2].SrcBlend, D3D12_BLEND_SRC_ALPHA);
-            assert_eq!(host.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
-        }
-    }
-
-    #[test]
-    fn blend_states_without_integer_blending_are_kept() {
-        // No integer target.
-        let b = blending(false);
-        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT]);
-        assert_eq!(host_blend(&b, &t), b);
-        // An integer target that does not blend.
-        let mut b = blending(true);
-        b.RenderTarget[1].BlendEnable = false.into();
-        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT]);
-        assert_eq!(host_blend(&b, &t), b);
-        // Integer formats past the targets in use.
-        let mut t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
-        t.RTFormats[1] = DXGI_FORMAT_R8_UINT;
-        assert_eq!(host_blend(&blending(false), &t), blending(false));
     }
 
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
@@ -1706,9 +1371,11 @@ mod tests {
             eprintln!("no host depth bounds support; skipped");
             return;
         }
-        // WARP (the CI runner has no card) reports the test supported and passes the draw anyway.
-        if on_warp(&host.device) {
-            eprintln!("depth bounds on the software adapter; skipped");
+        // The software adapter says it takes the test and draws through it
+        // all the same (depth 0.5 passes bounds of [0.6, 1.0]): the test is
+        // for a card.
+        if crate::host::on_warp() {
+            eprintln!("the software adapter does not apply depth bounds; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
@@ -1749,7 +1416,7 @@ mod tests {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(&vs),
             PS: code(&ps),
-            BlendState: g.blend,
+            BlendState: host_blend(g.blend, &g.targets.RTFormats),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -1803,7 +1470,14 @@ mod tests {
             // SAFETY: valid heap and resource descriptions.
             unsafe {
                 host.device
-                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, state, Some(&clear), &mut out)
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &rd,
+                        state,
+                        Some(&clear),
+                        &mut out,
+                    )
                     .unwrap();
             }
             out.unwrap()
@@ -1874,8 +1548,6 @@ mod tests {
             // Replay onto a second host list, exercising `State::replay`.
             let list = host.new_list().unwrap();
             state.replay(&list);
-            let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1892,15 +1564,22 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
-                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                host.output_views(|views| {
+                    let rtv = views.rtv(Some(&color), None);
+                    let dsv = views.dsv(&depth, None);
+                    list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                    list.list
+                        .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                    list.list
+                        .OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                });
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
-                list.list
-                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
                 list.list.DrawInstanced(3, 1, 0, 0);
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &color,
@@ -1926,7 +1605,9 @@ mod tests {
                 let src = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&color),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
                 };
                 list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 list.list.ResourceBarrier(&[crate::host::transition(
@@ -1947,66 +1628,540 @@ mod tests {
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
-        assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        assert_eq!(
+            run_draw(0.6, 1.0),
+            0,
+            "depth 0.5 outside [0.6, 1.0] must be rejected"
+        );
+        assert_eq!(
+            run_draw(0.4, 0.6),
+            255,
+            "depth 0.5 inside [0.4, 0.6] must pass"
+        );
     }
 
-    fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
-        D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
-            SemanticIndex: 0,
+    fn compile_fxc(src: &str, profile: &[u8]) -> Vec<u8> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source and null-terminated profile string.
+        let compiled = unsafe {
+            D3DCompile(
+                src.as_ptr().cast(),
+                src.len(),
+                PCSTR(c"pso_test".as_ptr().cast()),
+                None,
+                None,
+                PCSTR(c"main".as_ptr().cast()),
+                PCSTR(profile.as_ptr()),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = compiled {
+            let msg = errors
+                .map(|b| {
+                    // SAFETY: error blob bytes.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            b.GetBufferPointer().cast::<u8>(),
+                            b.GetBufferSize(),
+                        )
+                    };
+                    String::from_utf8_lossy(bytes).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("D3DCompile failed ({e}): {msg}");
+        }
+        let blob = code.expect("compiled shader");
+        // SAFETY: compiled DXBC blob bytes.
+        unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        }
+        .to_vec()
+    }
+
+    fn make_rt_tex(host: &crate::host::Host, format: DXGI_FORMAT) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
             Format: format,
-            InputSlot: 0,
-            AlignedByteOffset: offset,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            InstanceDataStepRate: 0,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: valid heap and texture description.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rd,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut out,
+                )
+                .expect("render target texture");
+        }
+        out.unwrap()
+    }
+
+    fn readback_pixel(
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        tex: &ID3D12Resource,
+        format: DXGI_FORMAT,
+    ) -> ID3D12Resource {
+        let readback = host.read_back_buffer(1024).expect("readback buffer");
+        // SAFETY: open list, live render target and readback buffer.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                tex,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+        }
+        readback
+    }
+
+    fn map_first_byte(readback: &ID3D12Resource) -> u8 {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: submission finished; buffer holds at least 1024 bytes.
+        unsafe {
+            readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let v = *ptr.cast::<u8>();
+            readback.Unmap(0, None);
+            v
         }
     }
 
-    fn offsets(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Vec<u32> {
-        let state = GraphicsState {
-            inputs: inputs.to_vec(),
-            ..GraphicsState::default()
+    fn make_graphics_pso(
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        vs: &[u8],
+        ps: &[u8],
+        g: &GraphicsState,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer, never released by the descriptor.
+            pRootSignature: unsafe { std::mem::transmute_copy(root) },
+            VS: code(vs),
+            PS: code(ps),
+            BlendState: host_blend(g.blend, &g.targets.RTFormats),
+            SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer,
+            DepthStencilState: g.depth,
+            IBStripCutValue: g.strip_cut,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: g.targets.NumRenderTargets,
+            RTVFormats: g.targets.RTFormats,
+            DSVFormat: g.depth_format,
+            SampleDesc: g.samples,
+            ..Default::default()
         };
-        state.elements().iter().map(|e| e.offset).collect()
+        // SAFETY: live root signature and bytecode slices.
+        unsafe { device.CreateGraphicsPipelineState(&desc) }
     }
 
-    /// An appended element after one of 1 or 2 bytes started right after
-    /// it; D3D12 aligns it to min(4, its size), so the rectangle expansion
-    /// read its vertices from the wrong bytes.
+    /// `host_blend` previously set `IndependentBlendEnable = true` and copied
+    /// `RenderTarget[0]` (with `LogicOpEnable = true`) into slots `1..8`, then
+    /// cleared `LogicOpEnable` only on integer slots. That left `LogicOpEnable`
+    /// enabled while `IndependentBlendEnable` was true, causing D3D12 to reject
+    /// both single-target integer PSOs and mixed float+integer PSOs with
+    /// `E_INVALIDARG`.
     #[test]
-    fn appended_elements_are_aligned() {
-        const APPEND: u32 = D3D12_APPEND_ALIGNED_ELEMENT;
-        // RG8 (2 bytes) then RG32 float: 4, not 2.
-        let a = [
-            element(DXGI_FORMAT_R8G8_UNORM, 0),
-            element(DXGI_FORMAT_R32G32_FLOAT, APPEND),
-        ];
-        assert_eq!(offsets(&a), [0, 4]);
-        // R8 then R16 float: 2, not 1; then R8 packs right after it.
-        let b = [
-            element(DXGI_FORMAT_R8_UNORM, 0),
-            element(DXGI_FORMAT_R16_FLOAT, APPEND),
-            element(DXGI_FORMAT_R8_UNORM, APPEND),
-        ];
-        assert_eq!(offsets(&b), [0, 2, 4]);
-        // Already aligned layouts are unchanged.
-        let c = [
-            element(DXGI_FORMAT_R8G8B8A8_UNORM, 0),
-            element(DXGI_FORMAT_R32G32_FLOAT, APPEND),
-            element(DXGI_FORMAT_R32G32B32_FLOAT, APPEND),
-        ];
-        assert_eq!(offsets(&c), [0, 4, 12]);
+    fn host_blend_with_logic_op_and_integer_rt_creates_valid_pso_and_draws() {
+        let Some(host) = host() else {
+            return;
+        };
+        let vs = compile_fxc(VS, b"vs_5_1\0");
+        let ps_uint = compile_fxc("uint main() : SV_Target { return 42u; }", b"ps_5_1\0");
+        let ps_mixed = compile_fxc(
+            "struct Out { float4 c : SV_Target0; uint m : SV_Target1; };
+             Out main() { Out o; o.c = float4(1, 0, 0, 1); o.m = 77u; return o; }",
+            b"ps_5_1\0",
+        );
+        let (root, _) = root_signature(&host.device, &[], &[], false).expect("root sig");
+
+        // Case A: single R8_UINT render target with LogicOpEnable = true and IndependentBlendEnable = false.
+        let mut g1 = GraphicsState::default();
+        g1.depth.DepthEnable = false.into();
+        g1.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g1.blend.IndependentBlendEnable = false.into();
+        g1.blend.RenderTarget[0].BlendEnable = false.into();
+        g1.blend.RenderTarget[0].LogicOpEnable = true.into();
+        g1.blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_COPY;
+        g1.targets.NumRenderTargets = 1;
+        g1.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let pso1 = make_graphics_pso(&host.device, &root, &vs, &ps_uint, &g1)
+            .expect("single R8_UINT PSO with LogicOpEnable must not be rejected");
+
+        // Execute a real GPU draw with pso1 and verify output texel == 42.
+        let rt_uint = make_rt_tex(host, DXGI_FORMAT_R8_UINT);
+        let list = host.new_list().expect("list");
+        let vp = D3D12_VIEWPORT {
+            Width: 4.0,
+            Height: 4.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let rect = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        // SAFETY: open list, live resources.
+        unsafe {
+            host.output_views(|views| {
+                let rtv = views.rtv(Some(&rt_uint), None);
+                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            });
+            list.list.RSSetViewports(&[vp]);
+            list.list.RSSetScissorRects(&[rect]);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&pso1);
+            list.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            list.list.DrawInstanced(3, 1, 0, 0);
+        }
+        let rb1 = readback_pixel(host, &list, &rt_uint, DXGI_FORMAT_R8_UINT);
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(map_first_byte(&rb1), 42, "R8_UINT draw must write 42");
+
+        // Case B: mixed [R8G8B8A8_UNORM, R8_UINT] with LogicOpEnable = true and IndependentBlendEnable = false.
+        let mut g2 = g1;
+        g2.targets.NumRenderTargets = 2;
+        g2.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g2.targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+        let pso2 = make_graphics_pso(&host.device, &root, &vs, &ps_mixed, &g2)
+            .expect("mixed UNORM+UINT PSO with LogicOpEnable must not be rejected");
+
+        let rt_color = make_rt_tex(host, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let list2 = host.new_list().expect("list2");
+        // SAFETY: open list, live resources.
+        unsafe {
+            host.output_views(|views| {
+                let rtvs = [
+                    views.rtv(Some(&rt_color), None),
+                    views.rtv(Some(&rt_uint), None),
+                ];
+                list2.list.ClearRenderTargetView(rtvs[0], &[0.0; 4], None);
+                list2.list.ClearRenderTargetView(rtvs[1], &[0.0; 4], None);
+                list2
+                    .list
+                    .OMSetRenderTargets(2, Some(rtvs.as_ptr()), false, None);
+            });
+            list2.list.RSSetViewports(&[vp]);
+            list2.list.RSSetScissorRects(&[rect]);
+            list2.list.SetGraphicsRootSignature(&root);
+            list2.list.SetPipelineState(&pso2);
+            list2.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            list2.list.DrawInstanced(3, 1, 0, 0);
+        }
+        let rb_color = readback_pixel(host, &list2, &rt_color, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let rb_mask = readback_pixel(host, &list2, &rt_uint, DXGI_FORMAT_R8_UINT);
+        list2.close();
+        host.execute(&[&list2]);
+        assert_eq!(
+            map_first_byte(&rb_color),
+            255,
+            "RT0 UNORM red channel must be 255"
+        );
+        assert_eq!(map_first_byte(&rb_mask), 77, "RT1 R8_UINT must be 77");
     }
 
-    /// An explicit offset near 4 GiB overflowed the next appended offset
-    /// (a panic in debug builds).
+    /// Reused console pipeline stream structs can leave stale non-zero formats
+    /// in `RTFormats[NumRenderTargets..8]`. D3D12 rejects any PSO with a
+    /// non-`DXGI_FORMAT_UNKNOWN` format past `NumRenderTargets`, so
+    /// `GraphicsState::read` must clear those unused slots.
     #[test]
-    fn a_huge_explicit_offset_does_not_overflow() {
-        let inputs = [
-            element(DXGI_FORMAT_R32G32B32A32_FLOAT, u32::MAX - 8),
-            element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
-        ];
-        let _ = offsets(&inputs);
+    fn rt_format_array_clears_stale_formats_past_num_render_targets() {
+        let Some(host) = host() else {
+            return;
+        };
+        let vs = compile_fxc(VS, b"vs_5_1\0");
+        let ps = compile_fxc(PS, b"ps_5_1\0");
+        let (root, _) = root_signature(&host.device, &[], &[], false).expect("root sig");
+
+        #[repr(C, align(8))]
+        struct Sub15(u32, D3D12_RT_FORMAT_ARRAY);
+        let mut rts = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: 1,
+            RTFormats: [DXGI_FORMAT_UNKNOWN; 8],
+        };
+        rts.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // Stale leftover formats past NumRenderTargets = 1.
+        rts.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+        rts.RTFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let sub = Sub15(15, rts);
+
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        // SAFETY: `sub` is a complete subobject 15.
+        unsafe { g.read(15, (&raw const sub).cast()) };
+        let pso = make_graphics_pso(&host.device, &root, &vs, &ps, &g)
+            .expect("PSO with stale formats cleared past NumRenderTargets must succeed");
+        assert_eq!(g.targets.NumRenderTargets, 1);
+        assert_eq!(g.targets.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(g.targets.RTFormats[1], DXGI_FORMAT_UNKNOWN);
+        assert_eq!(g.targets.RTFormats[2], DXGI_FORMAT_UNKNOWN);
+        let rt = make_rt_tex(host, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let list = host.new_list().expect("list");
+        let vp = D3D12_VIEWPORT {
+            Width: 4.0,
+            Height: 4.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let rect = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        // SAFETY: open list, live resources.
+        unsafe {
+            host.output_views(|views| {
+                let rtv = views.rtv(Some(&rt), None);
+                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            });
+            list.list.RSSetViewports(&[vp]);
+            list.list.RSSetScissorRects(&[rect]);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            list.list.DrawInstanced(3, 1, 0, 0);
+        }
+        let rb = readback_pixel(host, &list, &rt, DXGI_FORMAT_R8G8B8A8_UNORM);
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(map_first_byte(&rb), 255);
     }
+
+    /// With a blendable UNORM target alongside an integer target and
+    /// `IndependentBlendEnable = false`, `host_blend` must preserve blending on
+    /// the UNORM target while turning it off on the integer target.
+    #[test]
+    fn host_blend_preserves_unorm_blending_alongside_integer_target() {
+        let Some(host) = host() else {
+            return;
+        };
+        let vs = compile_fxc(VS, b"vs_5_1\0");
+        let ps = compile_fxc(
+            "struct Out { float4 c : SV_Target0; uint m : SV_Target1; };
+             Out main() { Out o; o.c = float4(0.25, 0, 0, 1); o.m = 9u; return o; }",
+            b"ps_5_1\0",
+        );
+        let (root, _) = root_signature(&host.device, &[], &[], false).expect("root sig");
+
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+
+        let pso = make_graphics_pso(&host.device, &root, &vs, &ps, &g)
+            .expect("mixed additive UNORM + integer PSO must succeed");
+        let rt_color = make_rt_tex(host, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let rt_uint = make_rt_tex(host, DXGI_FORMAT_R8_UINT);
+        let list = host.new_list().expect("list");
+        let vp = D3D12_VIEWPORT {
+            Width: 4.0,
+            Height: 4.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let rect = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        // SAFETY: open list, live resources.
+        unsafe {
+            host.output_views(|views| {
+                let rtvs = [
+                    views.rtv(Some(&rt_color), None),
+                    views.rtv(Some(&rt_uint), None),
+                ];
+                list.list.ClearRenderTargetView(rtvs[0], &[0.0; 4], None);
+                list.list.ClearRenderTargetView(rtvs[1], &[0.0; 4], None);
+                list.list
+                    .OMSetRenderTargets(2, Some(rtvs.as_ptr()), false, None);
+            });
+            list.list.RSSetViewports(&[vp]);
+            list.list.RSSetScissorRects(&[rect]);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            list.list.DrawInstanced(3, 1, 0, 0);
+            list.list.DrawInstanced(3, 1, 0, 0);
+        }
+        let rb_color = readback_pixel(host, &list, &rt_color, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let rb_uint = readback_pixel(host, &list, &rt_uint, DXGI_FORMAT_R8_UINT);
+        list.close();
+        host.execute(&[&list]);
+        let red = map_first_byte(&rb_color);
+        assert!(
+            (126..=129).contains(&red),
+            "two additive 0.25 draws into UNORM target must blend to ~128 (got {red})"
+        );
+        assert_eq!(
+            map_first_byte(&rb_uint),
+            9,
+            "integer target must receive unblended 9"
+        );
+    }
+}
+
+/// Whether the host blends into render targets of `format`. It never does into integer
+/// formats (`R8_UINT`...), where the console's hardware leaves blending out.
+fn blendable(format: DXGI_FORMAT) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(i32, bool)>> = std::sync::Mutex::new(Vec::new());
+    if format == DXGI_FORMAT_UNKNOWN {
+        return true;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, b)) = known.iter().find(|k| k.0 == format.0) {
+        return b;
+    }
+    let Some(host) = host() else { return true };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let b = asked.is_err() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_BLENDABLE.0 != 0;
+    if !b {
+        tracing::info!(
+            format = format.0,
+            "the host does not blend into this format: blending off for such targets"
+        );
+    }
+    known.push((format.0, b));
+    b
+}
+
+/// (Neptune) The title's blend state for the host: no blending or logic operation on a
+/// render target of an integer format. The console takes such a state and ignores it there;
+/// the host refuses it ("the render target format at slot 2 is R8_UINT; this format does not
+/// support blending", an error of the debug layer's on 2026-11-25).
+fn host_blend(mut blend: D3D12_BLEND_DESC, formats: &[DXGI_FORMAT; 8]) -> D3D12_BLEND_DESC {
+    // (the UINT and SINT formats a target can have)
+    const INTEGER: [i32; 20] = [
+        3, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62,
+    ];
+    // And any other format the host says it does not blend into (`blendable`, from
+    // JoshuuDev/victory-amd 46dfc10, whose fix this is for the mesh pipelines too: the
+    // windshield wiper mask blends MAX into an R8_UINT target and was refused).
+    let integer = |f: DXGI_FORMAT| INTEGER.contains(&f.0) || f.0 == 64 || !blendable(f);
+    if formats.iter().any(|&f| integer(f)) {
+        if !blend.IndependentBlendEnable.as_bool() {
+            let first = blend.RenderTarget[0];
+            let active = first.BlendEnable.as_bool() || first.LogicOpEnable.as_bool();
+            let has_blendable = formats
+                .iter()
+                .any(|&f| f != DXGI_FORMAT_UNKNOWN && !integer(f));
+            if active && has_blendable {
+                // One state for every target: copy slot 0 to active targets so only integer
+                // ones lose blending. D3D12 forbids LogicOpEnable on any slot when
+                // IndependentBlendEnable is true, so clear LogicOpEnable everywhere.
+                blend.IndependentBlendEnable = true.into();
+                for (target, &format) in blend.RenderTarget.iter_mut().zip(formats) {
+                    if format != DXGI_FORMAT_UNKNOWN {
+                        *target = first;
+                    } else {
+                        target.BlendEnable = false.into();
+                    }
+                    target.LogicOpEnable = false.into();
+                }
+            } else if active {
+                // Every active target is non-blendable/integer: disable on slot 0 without
+                // turning on IndependentBlendEnable.
+                blend.RenderTarget[0].BlendEnable = false.into();
+                blend.RenderTarget[0].LogicOpEnable = false.into();
+            }
+        }
+        for (target, &format) in blend.RenderTarget.iter_mut().zip(formats) {
+            if integer(format) {
+                target.BlendEnable = false.into();
+                target.LogicOpEnable = false.into();
+            }
+        }
+    }
+    // D3D12 rejects any PSO with IndependentBlendEnable = true and LogicOpEnable = true
+    // on any render target slot (even unused slots with DXGI_FORMAT_UNKNOWN).
+    if blend.IndependentBlendEnable.as_bool() {
+        for target in &mut blend.RenderTarget {
+            target.LogicOpEnable = false.into();
+        }
+    }
+    blend
 }

@@ -13,8 +13,16 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Why [`Host::new`] gives no hardware device while gpud holds the card
+/// (`ANYXBOXX_TEST_NO_CARD=1`); the tests that need one skip.
+pub const NO_CARD: &str = "the card is held by gpud (ANYXBOXX_TEST_NO_CARD=1); hardware tests run in train's gate";
+
 pub struct Host {
     pub device: ID3D12Device,
+    /// The direct queue every test draw and dispatch runs on: making one
+    /// costs more than most of the work it runs.
+    #[cfg(test)]
+    queue: std::sync::OnceLock<ID3D12CommandQueue>,
 }
 
 /// What the stage declares that a pipeline must match.
@@ -58,6 +66,25 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+/// A readback mapping that gave no pointer (a device lost under memory
+/// pressure beside a game) is an error, never a read through null.
+#[cfg(test)]
+fn mapped(p: *mut std::ffi::c_void) -> Result<(), String> {
+    if p.is_null() {
+        Err("Map gave no pointer (device lost or out of memory)".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapping_without_a_pointer_is_an_error() {
+    assert!(mapped(std::ptr::null_mut()).unwrap_err().contains("no pointer"));
+    let mut word = 0u32;
+    assert!(mapped((&raw mut word).cast()).is_ok());
+}
+
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
@@ -66,6 +93,10 @@ impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        // `dev.py gate` while gpud runs the game: no hardware device.
+        if !warp && std::env::var_os("ANYXBOXX_TEST_NO_CARD").is_some_and(|v| v == "1") {
+            return Err(NO_CARD.into());
+        }
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -119,10 +150,35 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host {
+                device,
+                #[cfg(test)]
+                queue: std::sync::OnceLock::new(),
+            })
         }
     }
+}
 
+#[cfg(test)]
+impl Host {
+    /// [`Host::queue`], made on first use.
+    fn queue(&self) -> Result<ID3D12CommandQueue, String> {
+        if let Some(queue) = self.queue.get() {
+            return Ok(queue.clone());
+        }
+        // SAFETY: a plain D3D12 call with a description that outlives it.
+        let queue: ID3D12CommandQueue = unsafe {
+            self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .map_err(err)?;
+        Ok(self.queue.get_or_init(|| queue).clone())
+    }
+}
+
+impl Host {
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.
@@ -157,20 +213,13 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV. A shader that asks where
-        // the title's ray-tracing structure is (`USER_STRUCTURE`) reads the
-        // host's as the root SRV `SLOT_STRUCTURE`.
+        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
         let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
                 let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                let structure = s
-                    .user_data
-                    .iter()
-                    .any(|u| u.root == crate::native::RootType::Other(super::USER_STRUCTURE))
-                    .then_some((super::SLOT_STRUCTURE, 1));
-                cbvs.chain(srvs).chain(structure).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
         views.sort_unstable();
@@ -192,24 +241,12 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            self.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
             for (n, d) in s.static_samplers.iter().enumerate() {
                 let [u, v, w] = d.address.map(|a| D3D12_TEXTURE_ADDRESS_MODE(a as i32));
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(d.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(d.filter as i32),
                     AddressU: u,
                     AddressV: v,
                     AddressW: w,
@@ -321,22 +358,6 @@ impl Host {
         Ok((root, pso))
     }
 
-    /// A graphics pipeline with the geometry stage's resource bindings.
-    pub fn geometry_pipeline(
-        &self,
-        vs: &HostShader,
-        gs: &HostShader,
-        ps: &HostShader,
-    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let root = self.root_signature_for(&[
-            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
-            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
-            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
-        ])?;
-        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
-        Ok((root, pso))
-    }
-
     /// A graphics pipeline with the given root signature; vertex inputs
     /// packed in register order.
     pub fn pipeline_with(
@@ -348,7 +369,8 @@ impl Host {
         self.pipeline_with_gs(root, vs, None, ps)
     }
 
-    /// As [`Host::pipeline_with`], with an optional geometry shader.
+    /// As [`Host::pipeline_with`], with a geometry shader between the two
+    /// (the rectangle stage, `rect_list_gs`).
     pub fn pipeline_with_gs(
         &self,
         root: &ID3D12RootSignature,
@@ -429,7 +451,7 @@ impl Host {
         }
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(|e| self.explained(e))
+        pso.map_err(err)
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
@@ -635,6 +657,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        table_address_srvs: Vec::new(),
+        table_address_places: Vec::new(),
     }
 }
 
@@ -653,11 +677,103 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
-    /// A ray-tracing structure the host's driver builds, bound as a root
-    /// SRV ([`Host::dispatch`] only): a top level of one instance (identity
-    /// transform, ID 0, mask 0xff, no flags) of a bottom level of these
-    /// triangles, one opaque geometry.
-    Structure(Vec<[[f32; 3]; 3]>),
+    /// A root SRV of a host top level built from this scene before the
+    /// dispatch, or of address 0 for `None` ([`Host::dispatch`] only).
+    Tlas(Option<super::host_tlas::Scene>),
+    /// A root UAV over a zeroed buffer of as many dwords as this holds; the run's contents
+    /// replace them.
+    Uav(std::cell::RefCell<Vec<u32>>),
+}
+
+/// A [`Root::Uav`] buffer, the read-back buffer it is copied to and the dwords it goes back to.
+#[cfg(test)]
+struct RootUav<'a> {
+    buffer: ID3D12Resource,
+    readback: ID3D12Resource,
+    back: &'a std::cell::RefCell<Vec<u32>>,
+}
+
+#[cfg(test)]
+impl<'a> RootUav<'a> {
+    /// A zeroed (committed) buffer of `back`'s dwords, and its read-back buffer.
+    fn new(dev: &ID3D12Device, back: &'a std::cell::RefCell<Vec<u32>>) -> Result<Self, String> {
+        let bytes = (back.borrow().len() as u64 * 4).max(4);
+        let make = |kind, flags, state| {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a plain buffer description.
+            unsafe {
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: kind,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut r,
+                )
+                .map_err(err)?;
+            }
+            r.ok_or_else(|| "no resource".to_string())
+        };
+        Ok(Self {
+            buffer: make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            )?,
+            readback: make(
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?,
+            back,
+        })
+    }
+
+    /// Records the copy into the read-back buffer, after the run that wrote it.
+    fn copy(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list; both buffers live until the caller's fence.
+        unsafe {
+            // (Promoted from the common state by the run.)
+            list.ResourceBarrier(&[transition(
+                &self.buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let bytes = self.back.borrow().len() as u64 * 4;
+            list.CopyBufferRegion(&self.readback, 0, &self.buffer, 0, bytes);
+        }
+    }
+
+    /// The copied dwords back into the caller's, once the card is done.
+    fn read(&self) -> Result<(), String> {
+        let mut back = self.back.borrow_mut();
+        // SAFETY: the copy finished; the mapping covers the dwords.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            self.readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
+            let n = back.len();
+            back.copy_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), n));
+            self.readback.Unmap(0, None);
+        }
+        Ok(())
+    }
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -690,12 +806,7 @@ impl Host {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // are kept alive until the fence says the GPU is done.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
+            let queue = self.queue()?;
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(err)?;
@@ -877,8 +988,16 @@ impl Host {
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
             list.SetGraphicsRootSignature(root);
+            let mut root_uavs = Vec::new();
             for (param, arg) in &d.roots {
                 match arg {
+                    Root::Constants(data) if data.is_empty() => {
+                        // A program that declares no user data leaves this root unset: D3D12
+                        // leaves unset root constants undefined, not zero, which is harmless
+                        // only because such a program reads none of them. Passing the empty list
+                        // on - count 0 with a pointer into nothing - takes the process down
+                        // inside SetGraphicsRoot32BitConstants on an NVIDIA card.
+                    }
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
                         *param,
                         data.len() as u32,
@@ -895,7 +1014,15 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Structure(_) => return Err("root views in a draw".into()),
+                    Root::Uav(back) => {
+                        let u = RootUav::new(dev, back)?;
+                        list.SetGraphicsRootUnorderedAccessView(
+                            *param,
+                            u.buffer.GetGPUVirtualAddress(),
+                        );
+                        root_uavs.push(u);
+                    }
+                    Root::View { .. } | Root::Tlas(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -926,6 +1053,9 @@ impl Host {
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            for u in &root_uavs {
+                u.copy(&list);
             }
             list.ResourceBarrier(&[transition(
                 &target,
@@ -981,6 +1111,7 @@ impl Host {
             }
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
             let mut out = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
                 let row = std::slice::from_raw_parts(
@@ -990,6 +1121,9 @@ impl Host {
                 out.extend_from_slice(row);
             }
             readback.Unmap(0, None);
+            for u in &root_uavs {
+                u.read()?;
+            }
             drop(keep);
             Ok(out)
         }
@@ -1023,10 +1157,22 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
-    /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
-    Cube(u32, u16, &'a [[f32; 4]]),
+    /// A 2D texture SRV in `format` (`width`, `height`, `bytes_per_texel`, raw texel bytes).
+    FormattedTexture(DXGI_FORMAT, u32, u32, u32, &'a [u8]),
+    /// An RGBA32F texture SRV with its whole mip chain (width, height, the texels of each
+    /// level after the one before, down to 1x1).
+    Mipped(u32, u32, &'a [[f32; 4]]),
+    /// An RGBA32F cube SRV (face size, texels of faces +x -x +y -y +z -z).
+    Cube(u32, &'a [[f32; 4]]),
+    /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
+    Texture3D(u32, u32, u32, &'a [[f32; 4]]),
+    /// A 2D texture SRV of nothing: the null view of a slot that shows no texture.
+    NullTexture,
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw buffer UAV holding these dwords (a host copy of title memory, as the memory
+    /// directory's views are).
+    RawUavData(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1079,12 +1225,7 @@ impl Host {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
+            let queue = self.queue()?;
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(err)?;
@@ -1201,23 +1342,67 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
-                            _ => unreachable!(),
+                    View::Texture3D(w, h, depth, texels) => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                            DepthOrArraySize: depth as u16,
+                            ..texture(w, h, D3D12_RESOURCE_FLAG_NONE)
                         };
-                        let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
-                        desc.DepthOrArraySize = faces as u16;
-                        desc.MipLevels = mips;
                         let tex = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &desc,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        for sub in 0..u32::from(mips) * faces {
-                            let mip = sub % u32::from(mips);
-                            let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
+                        let pitch = (w as usize * 16).next_multiple_of(256);
+                        let upload = make(
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            &buffer(
+                                (pitch * (h * depth) as usize) as u64,
+                                D3D12_RESOURCE_FLAG_NONE,
+                            ),
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )?;
+                        let mut p = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                        for (row, line) in texels.chunks(w as usize).enumerate() {
+                            std::ptr::copy_nonoverlapping(
+                                line.as_ptr().cast::<u8>(),
+                                p.cast::<u8>().add(row * pitch),
+                                line.len() * 16,
+                            );
+                        }
+                        upload.Unmap(0, None);
+                        let mut from = footprint(&upload, w, h);
+                        from.Anonymous.PlacedFootprint.Footprint.Depth = depth;
+                        list.CopyTextureRegion(&subresource(&tex), 0, 0, 0, &from, None);
+                        keep.push(upload);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        dev.CreateShaderResourceView(&tex, None, at);
+                        keep.push(tex);
+                    }
+                    View::Texture(..) | View::Cube(..) | View::Mipped(..) => {
+                        let (w0, h0, all, faces, levels) = match *v {
+                            View::Texture(w, h, t) => (w, h, t, 1, 1),
+                            View::Mipped(w, h, t) => (w, h, t, 1, 32 - w.max(h).leading_zeros()),
+                            View::Cube(n, t) => (n, n, t, 6, 1),
+                            _ => unreachable!(),
+                        };
+                        let mut desc = texture(w0, h0, D3D12_RESOURCE_FLAG_NONE);
+                        desc.DepthOrArraySize = faces as u16;
+                        desc.MipLevels = levels as u16;
+                        let tex = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let mut first = 0;
+                        for sub in 0..(faces * levels) as usize {
+                            let level = sub as u32 % levels;
+                            let (w, h) = ((w0 >> level).max(1), (h0 >> level).max(1));
                             let pitch = (w as usize * 16).next_multiple_of(256);
                             let upload = make(
                                 D3D12_HEAP_TYPE_UPLOAD,
@@ -1226,10 +1411,10 @@ impl Host {
                             )?;
                             let mut p = std::ptr::null_mut();
                             upload.Map(0, None, Some(&mut p)).map_err(err)?;
-                            let (level, rest) = texels.split_at((w * h) as usize);
-                            texels = rest;
+                            let texels = &all[first..];
+                            first += (w * h) as usize;
                             for y in 0..h as usize {
-                                let row = &level[y * w as usize..(y + 1) * w as usize];
+                                let row = &texels[y * w as usize..(y + 1) * w as usize];
                                 std::ptr::copy_nonoverlapping(
                                     row.as_ptr().cast::<u8>(),
                                     p.cast::<u8>().add(y * pitch),
@@ -1238,7 +1423,7 @@ impl Host {
                             }
                             upload.Unmap(0, None);
                             let mut at_face = subresource(&tex);
-                            at_face.Anonymous.SubresourceIndex = sub;
+                            at_face.Anonymous.SubresourceIndex = sub as u32;
                             list.CopyTextureRegion(
                                 &at_face,
                                 0,
@@ -1260,7 +1445,7 @@ impl Host {
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                                 TextureCube: D3D12_TEXCUBE_SRV {
-                                    MipLevels: u32::from(mips),
+                                    MipLevels: 1,
                                     ..Default::default()
                                 },
                             },
@@ -1272,7 +1457,83 @@ impl Host {
                         );
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) | View::HalfUintUav(_) => {
+                    View::FormattedTexture(format, w, h, bpp, bytes) => {
+                        let desc = texture_as(w, h, D3D12_RESOURCE_FLAG_NONE, format);
+                        let tex = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let row_bytes = (w * bpp) as usize;
+                        let pitch = row_bytes.next_multiple_of(256);
+                        let upload = make(
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            &buffer((pitch * h as usize) as u64, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )?;
+                        let mut p = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                        for y in 0..h as usize {
+                            let row = &bytes[y * row_bytes..(y + 1) * row_bytes];
+                            std::ptr::copy_nonoverlapping(
+                                row.as_ptr(),
+                                p.cast::<u8>().add(y * pitch),
+                                row_bytes,
+                            );
+                        }
+                        upload.Unmap(0, None);
+                        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&upload),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: format,
+                                        Width: w,
+                                        Height: h,
+                                        Depth: 1,
+                                        RowPitch: pitch as u32,
+                                    },
+                                },
+                            },
+                        };
+                        list.CopyTextureRegion(&subresource(&tex), 0, 0, 0, &src_loc, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MipLevels: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(&tex, Some(&srv), at);
+                        keep.push(upload);
+                        keep.push(tex);
+                    }
+                    View::NullTexture => {
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MipLevels: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+                    }
+                    View::RawUav(_) | View::RawUavData(_) | View::HalfUav(_) | View::HalfUintUav(_) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
@@ -1288,6 +1549,10 @@ impl Host {
                                 D3D12_BUFFER_UAV_FLAG_NONE,
                             ),
                             View::RawUav(n) => {
+                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
+                            }
+                            View::RawUavData(data) => {
+                                let n = data.len() as u32;
                                 (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }
                             _ => unreachable!(),
@@ -1309,6 +1574,16 @@ impl Host {
                                 },
                             },
                         };
+                        if let View::RawUavData(data) = v {
+                            let source = upload(data)?;
+                            list.CopyBufferRegion(&b, 0, &source, 0, bytes);
+                            list.ResourceBarrier(&[transition(
+                                &b,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                            keep.push(source);
+                        }
                         dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,
@@ -1414,10 +1689,25 @@ impl Host {
                 at.ptr += i * sampler_size;
                 dev.CreateSampler(s, at);
             }
+            let mut tlas = Vec::new();
+            for (_, arg) in &d.roots {
+                if let Root::Tlas(Some(scene)) = arg {
+                    tlas.push(super::host_tlas::build(dev, &list, scene, &mut keep)?);
+                }
+            }
+            let mut tlas = tlas.into_iter();
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
+            let mut root_uavs = Vec::new();
             for (param, arg) in &d.roots {
                 match arg {
+                    Root::Constants(data) if data.is_empty() => {
+                        // A program that declares no user data leaves this root unset: D3D12
+                        // leaves unset root constants undefined, not zero, which is harmless
+                        // only because such a program reads none of them. Passing the empty list
+                        // on - count 0 with a pointer into nothing - takes the process down
+                        // inside SetComputeRoot32BitConstants on an NVIDIA card.
+                    }
                     Root::Constants(data) => list.SetComputeRoot32BitConstants(
                         *param,
                         data.len() as u32,
@@ -1444,105 +1734,25 @@ impl Host {
                         }
                         keep.push(b);
                     }
-                    Root::Structure(triangles) => {
-                        let device: ID3D12Device5 = dev.cast().map_err(err)?;
-                        let builds: ID3D12GraphicsCommandList4 = list.cast().map_err(err)?;
-                        let words: Vec<u32> = triangles.iter().flatten().flatten().map(|f| f.to_bits()).collect();
-                        let vertices = upload(&words)?;
-                        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
-                            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-                            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                                    Transform3x4: 0,
-                                    IndexFormat: DXGI_FORMAT_UNKNOWN,
-                                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                                    IndexCount: 0,
-                                    VertexCount: 3 * triangles.len() as u32,
-                                    IndexBuffer: 0,
-                                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                                        StartAddress: vertices.GetGPUVirtualAddress(),
-                                        StrideInBytes: 12,
-                                    },
-                                },
-                            },
-                        };
-                        // A level built into a structure of its own, ordered before what reads it.
-                        let mut level = |inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| -> Result<u64, String> {
-                            let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-                            device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes);
-                            let space = |size: u64, state| {
-                                make(
-                                    D3D12_HEAP_TYPE_DEFAULT,
-                                    &buffer(size.max(256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                                    state,
-                                )
-                            };
-                            let result = space(
-                                sizes.ResultDataMaxSizeInBytes,
-                                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                            )?;
-                            let scratch = space(sizes.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
-                            builds.BuildRaytracingAccelerationStructure(
-                                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                                    DestAccelerationStructureData: result.GetGPUVirtualAddress(),
-                                    Inputs: inputs,
-                                    SourceAccelerationStructureData: 0,
-                                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
-                                },
-                                None,
-                            );
-                            builds.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                        // SAFETY: a borrowed pointer; the barrier never releases it.
-                                        pResource: std::mem::transmute_copy(&result),
-                                    }),
-                                },
-                            }]);
-                            let at = result.GetGPUVirtualAddress();
-                            keep.push(result);
-                            keep.push(scratch);
-                            Ok(at)
-                        };
-                        let bottom = level(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-                            NumDescs: 1,
-                            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                                pGeometryDescs: &geometry,
-                            },
-                        })?;
-                        // The instance: a 3x4 identity, ID 0 and mask 0xff, contribution 0 and
-                        // no flags, the bottom level's address.
-                        let mut instance = [0u32; 16];
-                        for k in [0, 5, 10] {
-                            instance[k] = 1.0f32.to_bits();
-                        }
-                        instance[12] = 0xff << 24;
-                        instance[14] = bottom as u32;
-                        instance[15] = (bottom >> 32) as u32;
-                        let instances = upload(&instance)?;
-                        let top = level(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-                            NumDescs: 1,
-                            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                                InstanceDescs: instances.GetGPUVirtualAddress(),
-                            },
-                        })?;
-                        list.SetComputeRootShaderResourceView(*param, top);
-                        keep.push(vertices);
-                        keep.push(instances);
+                    Root::Tlas(scene) => {
+                        let at = if scene.is_some() { tlas.next().unwrap_or(0) } else { 0 };
+                        list.SetComputeRootShaderResourceView(*param, at);
+                    }
+                    Root::Uav(back) => {
+                        let u = RootUav::new(dev, back)?;
+                        list.SetComputeRootUnorderedAccessView(
+                            *param,
+                            u.buffer.GetGPUVirtualAddress(),
+                        );
+                        root_uavs.push(u);
                     }
                 }
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
+            for u in &root_uavs {
+                u.copy(&list);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1572,10 +1782,15 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            // A removed device completes every fence (u64::MAX): read nothing back from it.
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {}", err(e)));
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
+                mapped(p)?;
                 let words = match size {
                     Some((w, h)) => {
                         let words = *n as usize;
@@ -1594,6 +1809,9 @@ impl Host {
                 };
                 rb.Unmap(0, None);
                 out.push(words);
+            }
+            for u in &root_uavs {
+                u.read()?;
             }
             drop(keep);
             Ok(out)

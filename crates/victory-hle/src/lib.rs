@@ -8,15 +8,12 @@
 //! | console-only system APIs | `xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll` | implemented here, in [`modules`] |
 //! | anything else | | an unimplemented-import stub from the loader |
 //!
-//! Resolution order: an implementation in [`modules`], then the host if
-//! [`HostPolicy`] allows that DLL, then `Missing`. Developer builds can
-//! explicitly replace XG with a local Scarlett GDK DLL via `VICTORY_XG_DLL`.
+//! Resolution order for every import: an implementation in [`modules`],
+//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+pub mod bvh_hook;
 mod host;
-mod image_watch;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
-
 pub mod modules;
 mod registry;
 pub mod runtime;
@@ -24,16 +21,6 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
-pub use victory_gpu::frame::protected_interval_us;
-#[cfg(windows)]
-pub use victory_gpu::set_title_dir;
-#[cfg(windows)]
-pub use victory_gpu::streamline;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
-
-#[cfg(windows)]
-pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -60,16 +47,6 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        #[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
-        if let Some(library) = modules::xg::native::library(dll) {
-            return match library.resolve(symbol) {
-                Some(address) => Resolution::Found {
-                    address,
-                    provenance: Provenance::Host,
-                },
-                None => Resolution::Missing,
-            };
-        }
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
             return Resolution::Found {
@@ -84,6 +61,31 @@ impl ImportResolver for HleResolver {
             },
             None => Resolution::Missing,
         }
+    }
+}
+
+/// Resolves through `inner` (the title's DLLs among what it sees), and
+/// puts ours between the title and the few exports of its own DLLs we
+/// stand in for ([`modules::bink::interpose`], `VICTORY_BINK_OPEN_LOG=1`).
+pub struct Interposed<'a> {
+    pub inner: &'a dyn ImportResolver,
+}
+
+impl ImportResolver for Interposed<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.inner.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && let Some(ours) = modules::bink::interpose(dll, &symbol.to_string(), address)
+        {
+            return Resolution::Found {
+                address: ours,
+                provenance: Provenance::Hle,
+            };
+        }
+        found
     }
 }
 
@@ -107,6 +109,24 @@ mod tests {
             r.classify("XGameRuntime.dll", &name("XGameRuntimeInitialize")),
             Some(Provenance::Hle)
         );
+    }
+
+    /// A title's own end of the process resolves to our logging export,
+    /// never to the host's silent `ExitProcess`.
+    #[test]
+    fn exit_process_resolves_to_hle() {
+        let r = HleResolver::new(HostPolicy::default());
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ] {
+            assert_eq!(
+                r.classify(dll, &name("ExitProcess")),
+                Some(Provenance::Hle),
+                "{dll}"
+            );
+        }
     }
 
     #[test]
@@ -143,32 +163,5 @@ mod tests {
                 &name("GetModuleHandleW")
             ),
             Some(Provenance::Hle)
-        );
-    }
-
-    // #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
-    // outside the host policy (its own `ws2_32` imports would be a network
-    // path `modules::net` never sees).
-    #[test]
-    fn the_rpc_runtime_is_implemented_here() {
-        let r = HleResolver::new(HostPolicy::none());
-        for call in [
-            "UuidCreate",
-            "UuidCreateSequential",
-            "UuidFromStringA",
-            "UuidFromStringW",
-            "UuidToStringA",
-            "UuidToStringW",
-            "RpcStringFreeA",
-            "RpcStringFreeW",
-        ] {
-            assert_eq!(
-                r.classify("rpcrt4.dll", &name(call)),
-                Some(Provenance::Hle),
-                "{call}"
-            );
-        }
-        // A call we do not implement is not passed to the host either.
-        assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
-    }
+        );    }
 }

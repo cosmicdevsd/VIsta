@@ -56,6 +56,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::host;
 
+pub(crate) mod ahead;
+pub(crate) mod batch_send;
+#[cfg(test)]
+mod bench;
+pub(crate) mod join;
+pub(crate) mod serial;
+pub(crate) mod reuse_full;
+pub(crate) mod shrink;
+mod show_whole;
+
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
 
@@ -155,58 +165,93 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     if count == 0 || count > HEAP_TILES {
         return None;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
-    let index = match found {
-        Some(index) => index,
-        None => {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-            };
-            let mut made: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation; the out pointer is ours.
-            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
-                return None;
+    let allocate = |h: &mut Heap, index: usize| -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+        let mut runs = Vec::new();
+        let mut left = count;
+        while left > 0 {
+            let &(start, tiles) = h.free.first()?;
+            let part = tiles.min(left);
+            runs.push((start, part));
+            if part == tiles {
+                h.free.remove(0);
+            } else {
+                h.free[0] = (start + part, tiles - part);
             }
-            let fresh = Heap {
-                heap: made?,
-                free: vec![(0, HEAP_TILES)],
-            };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            match pool.iter().position(Option::is_none) {
-                Some(index) => {
-                    pool[index] = Some(fresh);
-                    index
-                }
-                None => {
-                    pool.push(Some(fresh));
-                    pool.len() - 1
-                }
-            }
+            left -= part;
         }
+        Some((h.heap.clone(), index, runs))
     };
-    let h = pool[index].as_mut()?;
-    let mut runs = Vec::new();
-    let mut left = count;
-    while left > 0 {
-        let &(start, tiles) = h.free.first()?;
-        let part = tiles.min(left);
-        runs.push((start, part));
-        if part == tiles {
-            h.free.remove(0);
-        } else {
-            h.free[0] = (start + part, tiles - part);
-        }
-        left -= part;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+        let out = allocate(pool[index].as_mut()?, index);
+        ahead::low(free_tiles(&pool));
+        return out;
     }
-    Some((h.heap.clone(), index, runs))
+    drop(pool);
+    // (`VICTORY_TILES_REUSE_FULL`) Existing holes only: no new heap.
+    if !reuse_full::may_grow() {
+        return None;
+    }
+    let made = make_heap(device)?;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+        let out = allocate(pool[index].as_mut()?, index);
+        drop(pool);
+        drop(made);
+        return out;
+    }
+    let index = insert(&mut pool, made);
+    let out = allocate(pool[index].as_mut()?, index);
+    ahead::low(free_tiles(&pool));
+    out
+}
+
+/// A heap for the pool: 64 MiB of the card's memory. `None` if the host
+/// refused it.
+fn make_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let began = std::time::Instant::now();
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: u64::from(HEAP_TILES) * TILE,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    };
+    let mut made: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation; the out pointer is ours.
+    let created = serial::call(serial::on(), || unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) });
+    if let Err(e) = created {
+        tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+        return None;
+    }
+    ahead::heap_made(began);
+    made
+}
+
+/// `made` joins the pool with every tile free: its place.
+fn insert(pool: &mut Vec<Option<Heap>>, made: ID3D12Heap) -> usize {
+    let fresh = Heap {
+        heap: made,
+        free: vec![(0, HEAP_TILES)],
+    };
+    STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    match pool.iter().position(Option::is_none) {
+        Some(index) => {
+            pool[index] = Some(fresh);
+            index
+        }
+        None => {
+            pool.push(Some(fresh));
+            pool.len() - 1
+        }
+    }
+}
+
+/// The free tiles of every heap of the pool.
+fn free_tiles(pool: &[Option<Heap>]) -> u64 {
+    pool.iter().flatten().map(|h| u64::from(h.free_tiles())).sum()
 }
 
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
@@ -245,6 +290,10 @@ struct Given {
     packed: bool,
     /// The runs taken: the heap's place, first tile, tiles.
     runs: Vec<(usize, u32, u32)>,
+    /// (`VICTORY_TILES_AHEAD`) Levels given tiles ahead of their upload
+    /// ([`Tiled::ahead`]) and not written since: no view shows them, and a
+    /// card write zeroes them first ([`Tiled::claim`]).
+    fresh: u32,
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -328,6 +377,7 @@ impl Tiled {
                 levels: vec![false; standard.len()],
                 packed: false,
                 runs: Vec::new(),
+                fresh: 0,
             }),
             standard,
             packed: packed_tiles,
@@ -374,11 +424,34 @@ impl Tiled {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
+        // The upload writes them whole: given ahead, they are written now.
+        given.fresh = self.written(given.fresh, held);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // (lowmem #463, `VICTORY_TEXTURE_SHRINK`) Near the line the large levels get none, and at
+        // it the small ones still do (they got none: black).
+        let cap = shrink::cap();
+        let grant = if room {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else if cap != 0 && shrink::under_hard() {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else {
+            card
+        };
+        let mut changed = self.give_locked(&mut given, queue, device, texture, named, grant);
+        // (lowmem #463, `VICTORY_TILES_REUSE_FULL`) Without room the rest of the held levels
+        // (under the shrink cap if one is on) from existing holes only.
+        if !room && reuse_full::on() {
+            let rest = shrink::allowed(&self.standard, held, cap) & self.without_locked(&given, held);
+            if rest != 0 {
+                changed |= reuse_full::existing_only(|| {
+                    self.give_locked(&mut given, queue, device, texture, named, rest)
+                });
+                reuse_full::mapped(rest & !self.without_locked(&given, rest));
+            }
+        }
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -424,6 +497,7 @@ impl Tiled {
         if backed != 0 {
             self.card.fetch_or(backed, Ordering::Relaxed);
         }
+        given.fresh = self.written(given.fresh, backed);
         if without != 0 {
             self.unclaim(without);
         }
@@ -448,8 +522,69 @@ impl Tiled {
     /// zeros before the card's own write, so that what the write does not
     /// cover is not what the tiles' last owner left.
     pub(crate) fn claim(&self, levels: u32) -> u32 {
-        let fresh = self.without(levels);
+        let fresh = self.unwritten(levels);
         fresh & !self.claimed.fetch_or(fresh, Ordering::Relaxed)
+    }
+
+    /// Of `levels`, the ones without tiles, and the ones whose tiles were
+    /// given ahead and not written yet (they hold what their last owner
+    /// left, as new tiles do).
+    fn unwritten(&self, levels: u32) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        (self.without_locked(&given, levels) | given.fresh) & levels
+    }
+
+    /// `fresh` once a list wrote `levels` whole (with every level the card
+    /// packs together, if it wrote one of them).
+    fn written(&self, fresh: u32, levels: u32) -> u32 {
+        let wrote = self.expand(levels);
+        if fresh & wrote != 0 {
+            ahead::found(u64::from((fresh & wrote).count_ones()));
+        }
+        fresh & !wrote
+    }
+
+    /// `levels` with every level the card packs together when it names one
+    /// of them.
+    fn expand(&self, levels: u32) -> u32 {
+        let packed = self.with_level(self.standard.len() as u32);
+        if levels & packed != 0 { levels | packed } else { levels }
+    }
+
+    /// (`VICTORY_TILES_AHEAD=1`) On the thread that made the texture ready,
+    /// before any list uploads it: tiles for the held levels `held` that
+    /// have none, while `room` (the card has room for more host copies).
+    /// They are noted unwritten (`Given::fresh`) until the list that
+    /// uploads them is submitted ([`Tiled::uploaded`]) or the card writes
+    /// them ([`Tiled::card_wrote`]); until then no view shows them. The call
+    /// returns before the texture is filed ready, so the mapping is ahead
+    /// of its upload on the queue. The levels given.
+    pub(crate) fn ahead(&self, texture: &ID3D12Resource, held: u32, room: bool) -> u32 {
+        match host() {
+            Some(host) => self.ahead_on(host.queue(), &host.device, texture, held, room),
+            None => 0,
+        }
+    }
+
+    /// [`Tiled::ahead`] on a queue and a device.
+    pub(crate) fn ahead_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        room: bool,
+    ) -> u32 {
+        if !room {
+            ahead::no_room();
+            return 0;
+        }
+        let held = shrink::allowed(&self.standard, held & self.every_level(), shrink::cap());
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mapped = ahead::on_ahead(|| self.map_locked(&mut given, queue, device, texture, held));
+        given.fresh |= mapped;
+        ahead::given(u64::from(mapped.count_ones()));
+        mapped
     }
 
     /// Gives up the claim on `levels` ([`Tiled::claim`]): the zeros of the
@@ -516,8 +651,43 @@ impl Tiled {
         named: u32,
         may: u32,
     ) -> bool {
-        let has = |level: u32| level < 32 && named & (1 << level) != 0;
-        let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        self.map_locked(given, queue, device, texture, named & may);
+        self.shown_locked(given, named)
+    }
+
+    /// Tiles for the levels of `levels` that have none (the packed ones
+    /// together): the levels given, a bit each.
+    fn map_locked(
+        &self,
+        given: &mut Given,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        levels: u32,
+    ) -> u32 {
+        let on_host_queue = host().is_some_and(|h| h.queue() == queue);
+        self.map_locked_opts(
+            given,
+            queue,
+            device,
+            texture,
+            levels,
+            join::on(),
+            batch_send::on() && on_host_queue,
+        )
+    }
+
+    fn map_locked_opts(
+        &self,
+        given: &mut Given,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        levels: u32,
+        join_on: bool,
+        send_batched: bool,
+    ) -> u32 {
+        let now = |level: u32| level < 32 && levels & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         // (subresource, tiles, the level if it has tiles of its own) to map now.
         let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
@@ -529,72 +699,251 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
-        for (subresource, tiles, level) in wanted {
+        reuse_full::order(&mut wanted);
+        struct HeapBatch {
+            heap: ID3D12Heap,
+            index: usize,
+            coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+            sizes: Vec<D3D12_TILE_REGION_SIZE>,
+            flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+            starts: Vec<u32>,
+            counts: Vec<u32>,
+            levels: Vec<Option<usize>>,
+            runs: Vec<(u32, u32)>,
+            total_tiles: u32,
+        }
+
+        impl Drop for HeapBatch {
+            fn drop(&mut self) {
+                if !self.runs.is_empty() {
+                    give_back(self.index, &self.runs);
+                }
+            }
+        }
+
+        let new_batch = |heap: ID3D12Heap, index: usize| HeapBatch {
+            heap,
+            index,
+            coords: Vec::new(),
+            sizes: Vec::new(),
+            flags: Vec::new(),
+            starts: Vec::new(),
+            counts: Vec::new(),
+            levels: Vec::new(),
+            runs: Vec::new(),
+            total_tiles: 0,
+        };
+        let push_single = |batches: &mut std::collections::BTreeMap<usize, HeapBatch>,
+                           subresource: u32,
+                           tiles: u32,
+                           level: Option<usize>| {
             let Some((heap, index, runs)) = take(device, tiles) else {
-                continue;
+                return;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
+            let batch = batches.entry(index).or_insert_with(|| new_batch(heap, index));
+            // Transfer run ownership immediately so any unwind returns uncommitted tiles cleanly.
+            batch.runs.extend_from_slice(&runs);
+            batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,
                 Z: 0,
                 Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
+            });
+            batch.sizes.push(D3D12_TILE_REGION_SIZE {
                 NumTiles: tiles,
                 ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
-            let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
-                    Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
+            });
+            if join_on {
+                join::push_runs(&mut batch.flags, &mut batch.starts, &mut batch.counts, &runs);
+            } else {
+                batch.flags.resize(batch.flags.len() + runs.len(), D3D12_TILE_RANGE_FLAG_NONE);
+                batch.starts.extend(runs.iter().map(|run| run.0));
+                batch.counts.extend(runs.iter().map(|run| run.1));
             }
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
+            batch.levels.push(level);
+            batch.total_tiles += tiles;
+        };
+
+        let mut batches: std::collections::BTreeMap<usize, HeapBatch> = std::collections::BTreeMap::new();
+        let mut takes_saved = 0usize;
+        if join_on {
+            for group in join::group(&wanted, HEAP_TILES, false) {
+                if let Some((heap, index, runs)) = take(device, group.total_tiles) {
+                    let batch = batches.entry(index).or_insert_with(|| new_batch(heap, index));
+                    batch.runs.extend_from_slice(&runs);
+                    for region in &group.regions {
+                        batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                            X: 0,
+                            Y: 0,
+                            Z: 0,
+                            Subresource: region.start_subresource,
+                        });
+                        batch.sizes.push(D3D12_TILE_REGION_SIZE {
+                            NumTiles: region.num_tiles,
+                            ..Default::default()
+                        });
+                    }
+                    join::push_runs(&mut batch.flags, &mut batch.starts, &mut batch.counts, &runs);
+                    for &(_, _, level) in &group.items {
+                        batch.levels.push(level);
+                    }
+                    batch.total_tiles += group.total_tiles;
+                    takes_saved += group.items.len().saturating_sub(1);
+                } else {
+                    for (subresource, tiles, level) in group.items {
+                        push_single(&mut batches, subresource, tiles, level);
+                    }
+                }
             }
-            for &(start, count) in &runs {
+            if !batches.is_empty() {
+                let items: usize = batches.values().map(|b| b.levels.len()).sum();
+                let regions: usize = batches.values().map(|b| b.coords.len()).sum();
+                let ranges: usize = batches.values().map(|b| b.starts.len()).sum();
+                join::counted(items, regions, ranges, takes_saved);
+            }
+        } else {
+            for (subresource, tiles, level) in wanted {
+                push_single(&mut batches, subresource, tiles, level);
+            }
+        }
+        if batches.is_empty() {
+            return 0;
+        }
+        let commit = |given: &mut Given, batch: &mut HeapBatch| -> u32 {
+            given.runs.reserve(batch.runs.len());
+            let mut mapped = 0u32;
+            let mapped_levels = batch.levels.len() as u64;
+            for level in batch.levels.drain(..) {
+                match level {
+                    Some(level) => {
+                        given.levels[level] = true;
+                        mapped |= 1 << level;
+                    }
+                    None => {
+                        given.packed = true;
+                        mapped |= self.with_level(first_packed);
+                    }
+                }
+            }
+            let index = batch.index;
+            for (start, count) in batch.runs.drain(..) {
                 given.runs.push((index, start, count));
             }
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
+            STATS[2].fetch_add(u64::from(batch.total_tiles) * TILE, Ordering::Relaxed);
+            STATS[5].fetch_add(mapped_levels, Ordering::Relaxed);
+            mapped
+        };
+        if send_batched {
+            let enqueue_began = std::time::Instant::now();
+            let is_ahead = ahead::is_ahead();
+            let mut ops = Vec::with_capacity(batches.len());
+            for batch in batches.values_mut() {
+                ops.push(batch_send::Op {
+                    queue: queue.clone(),
+                    texture: texture.clone(),
+                    heap: batch.heap.clone(),
+                    coords: std::mem::take(&mut batch.coords),
+                    sizes: std::mem::take(&mut batch.sizes),
+                    flags: std::mem::take(&mut batch.flags),
+                    starts: std::mem::take(&mut batch.starts),
+                    counts: std::mem::take(&mut batch.counts),
+                    ahead: is_ahead,
+                });
+            }
+            match crate::host::send_thread::hand_over_tiles(ops) {
+                Ok(()) => {
+                    batch_send::enqueued(enqueue_began);
+                }
+                Err(ops) => {
+                    let began = std::time::Instant::now();
+                    crate::host::send_thread::wait_idle();
+                    ahead::waited(began);
+                    batch_send::run_batch(&ops);
+                }
+            }
+            let mut mapped = 0u32;
+            for (_, mut batch) in batches {
+                mapped |= commit(given, &mut batch);
+            }
+            return mapped;
         }
+        // After the lists handed to the thread that sends (`VICTORY_SEND_THREAD`).
+        let began = std::time::Instant::now();
+        crate::host::send_thread::wait_idle();
+        ahead::waited(began);
+        let mut mapped = 0u32;
+        for (_, mut batch) in batches {
+            let began = serial::call(serial::on(), || {
+                let began = std::time::Instant::now();
+                // SAFETY: a live reserved texture and a live heap of ours;
+                // `batch.coords.len()` regions of `batch.sizes` tiles from each
+                // subresource's first tile; `batch.starts.len()` ranges whose
+                // counts add up to `batch.total_tiles`, in three arrays of that
+                // length that live through the call.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        texture,
+                        batch.coords.len() as u32,
+                        Some(batch.coords.as_ptr()),
+                        Some(batch.sizes.as_ptr()),
+                        &batch.heap,
+                        batch.starts.len() as u32,
+                        Some(batch.flags.as_ptr()),
+                        Some(batch.starts.as_ptr()),
+                        Some(batch.counts.as_ptr()),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+                began
+            });
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            ahead::mapped(began);
+            mapped |= commit(given, &mut batch);
+        }
+        mapped
+    }
+
+    /// The first level a view may show, told anew from the levels `named`
+    /// (the title's or the card's own): the first of them that has tiles
+    /// and was written since they were given. Whether it changed.
+    fn shown_locked(&self, given: &Given, named: u32) -> bool {
+        let old = self.shown_by(given, named, false);
+        // `VICTORY_TILES_SHOW_WHOLE=1`: never past a smaller level without written tiles.
+        let shown = if show_whole::on() {
+            let whole = self.shown_by(given, named, true);
+            show_whole::note(old, whole);
+            whole
+        } else {
+            old
+        };
+        let changed = self.shown.swap(shown, Ordering::Release) != shown;
+        if changed {
+            crate::resource::bump_view_epoch();
+        }
+        changed
+    }
+
+    /// The first level a view may show by [`show_whole::first`]'s rule (`whole`).
+    fn shown_by(&self, given: &Given, named: u32, whole: bool) -> u32 {
+        let has = |level: u32| level < 32 && named & (1 << level) != 0;
+        let first_packed = self.standard.len() as u32;
         let with_tiles = |level: u32| {
-            if level < first_packed {
+            let given_tiles = if level < first_packed {
                 given.levels[level as usize]
             } else {
                 given.packed
-            }
+            };
+            given_tiles && given.fresh & (1 << level) == 0
         };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        self.shown.swap(shown, Ordering::Relaxed) != shown
+        show_whole::first(self.levels, whole, |level| has(level) && with_tiles(level))
     }
 
     /// The first level a view of the texture may show; `None` while no
     /// level is both held and given (the views are then as the title made
     /// them, and read zeros).
     pub(crate) fn first_shown(&self) -> Option<u32> {
-        let shown = self.shown.load(Ordering::Relaxed);
+        let shown = self.shown.load(Ordering::Acquire);
         (shown != u32::MAX).then_some(shown)
     }
 
@@ -647,29 +996,14 @@ impl Drop for Tiled {
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
-/// it started before it, and shows as many levels fewer (clamped to the
-/// remaining levels). `ResourceMinLODClamp` as [`min_lod_kept`] says.
+/// it started before it, shows as many levels fewer (clamped to the
+/// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
+/// resource, so moving the start of the view preserves that field.
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
-    show_from_as(desc, first, levels, min_lod_kept());
-}
-
-/// Whether a view [`show_from`] moves keeps its `ResourceMinLODClamp`,
-/// which counts from the resource's level 0, not from the view's first
-/// level (`VICTORY_MIN_LOD_KEEP=1`). Off by default: the clamp is lowered by
-/// the shift, as before, and the view can then show levels the title
-/// clamped away (a clamp of 5 on a view moved from level 0 to level 3 became
-/// 2, and levels 3 and 4 showed).
-fn min_lod_kept() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MIN_LOD_KEEP").is_some_and(|v| v == "1"))
-}
-
-/// [`show_from`], the minimum level kept (`keep`) or lowered by the shift.
-fn show_from_as(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32, keep: bool) {
     if first >= levels {
         return;
     }
-    let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
+    let clamp = |most: &mut u32, mips: &mut u32| {
         if first <= *most {
             return;
         }
@@ -678,20 +1012,17 @@ fn show_from_as(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: 
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
-        if !keep && *min_lod > 0.0 {
-            *min_lod = (*min_lod - fewer as f32).max(0.0);
-        }
     };
     match desc.ViewDimension {
         D3D12_SRV_DIMENSION_TEXTURE2D => {
             // SAFETY: `ViewDimension` selects `Texture2D`.
             let view = unsafe { &mut desc.Anonymous.Texture2D };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
+            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
         }
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: `ViewDimension` selects `Texture2DArray`.
             let view = unsafe { &mut desc.Anonymous.Texture2DArray };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
+            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
         }
         _ => {}
     }
@@ -728,6 +1059,10 @@ pub(crate) fn status() {
         s[9],
         s[10],
     );
+    ahead::line();
+    serial::line();
+    batch_send::line();
+    join::line();
 }
 
 /// On the card, without the title: what levels on demand relies on, with
@@ -816,19 +1151,25 @@ void look() {
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
-                let mut layer: Option<ID3D12Debug> = None;
-                let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
-                layer.iter().for_each(|l| l.EnableDebugLayer());
+                let layered = if crate::test_d3d12_debug::wanted() {
+                    crate::test_d3d12_debug::enable();
+                    true
+                } else {
+                    let mut layer: Option<ID3D12Debug> = None;
+                    let ok = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+                    layer.iter().for_each(|l| l.EnableDebugLayer());
+                    ok
+                };
                 if card && !layered {
                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
                     return None;
                 }
                 let mut device: Option<ID3D12Device> = None;
                 if card {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 } else {
                     let adapter = warp_adapter().ok()?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 }
                 let device = device?;
                 let messages = device.cast::<ID3D12InfoQueue>().ok();
@@ -857,6 +1198,7 @@ void look() {
                     .ok()?;
                 let allocator: ID3D12CommandAllocator =
                     device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                crate::alloc_count::track(&allocator);
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                     .ok()?;
@@ -898,7 +1240,12 @@ void look() {
                         let text = String::from_utf8_lossy(text);
                         let text = text.trim_end_matches('\0');
                         eprintln!("D3D12 says (severity {}, id {}): {text}", m.Severity.0, m.ID.0);
-                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
+                        let limit = if crate::test_d3d12_debug::wanted() {
+                            D3D12_MESSAGE_SEVERITY_WARNING.0
+                        } else {
+                            D3D12_MESSAGE_SEVERITY_ERROR.0
+                        };
+                        if m.Severity.0 <= limit && first_error.is_none() {
                             first_error = Some(text.to_owned());
                         }
                     }
@@ -1279,12 +1626,10 @@ void look() {
         give_back(singles[1].1, &singles[1].2);
     }
 
-    /// (v) A sample at level 0 through a view made by [`show_from_as`] of a
-    /// texture whose level 0 has no tiles, and through the view as the
-    /// title asked, both with the minimum level `min_lod` (`keep`: the moved
-    /// view keeps it, as `VICTORY_MIN_LOD_KEEP=1` has it). Each level reads
-    /// sixteen times its number plus one; level 0, without tiles, zero.
-    fn sample_resident_views(rig: &mut Rig, min_lod: f32, keep: bool) -> Option<[u32; 2]> {
+    /// (v) Sample LOD 0 through the adjusted and original views. Level 0
+    /// has no tiles. A minimum LOD inside the resident range should select
+    /// the same resource level through either view.
+    fn sample_resident_views(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
         rig.step = "step 5, the view from the first level with tiles";
         let cs = compile(LOOK, s!("look"), s!("cs_5_1")).ok()?;
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1335,7 +1680,7 @@ void look() {
                 },
             };
             let mut shown = as_asked;
-            show_from_as(&mut shown, tiled.first_shown()?, u32::from(LEVELS), keep);
+            show_from(&mut shown, tiled.first_shown()?, u32::from(LEVELS));
             assert_eq!(shown.Anonymous.Texture2D.MostDetailedMip, 1);
             let step = rig.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let mut at = views.GetCPUDescriptorHandleForHeapStart();
@@ -1376,10 +1721,7 @@ void look() {
             back.Unmap(0, None);
             read
         };
-        eprintln!(
-            "a sample at level 0, minimum level {min_lod}, kept {keep}: {} through the view from level 1, {} through the view as asked",
-            read[0], read[1]
-        );
+        eprintln!("sample at LOD 0, minimum {min_lod}: adjusted and original {read:?}");
         Some(read)
     }
 
@@ -1453,6 +1795,117 @@ void look() {
         assert_eq!(tiled.claim(small), small);
     }
 
+    /// (viii, worldstream `VICTORY_TILES_AHEAD`) Levels given ahead of the
+    /// list that uploads them: nothing shown and a card write would zero
+    /// them, until the upload's claim at the submission, which makes no
+    /// mapping call; then they read back as uploaded. Without room nothing
+    /// is given ahead.
+    fn levels_given_ahead(rig: &mut Rig) {
+        rig.step = "step 8, levels given ahead of their upload";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let (texture, tiled) = rig.reserved(&desc);
+        let layout = rig.footprints(&desc);
+        let held = from_level(2);
+        let given = tiled.ahead_on(&rig.queue, &rig.device, &texture, held, true);
+        rig.check("tiles given ahead");
+        assert!(given != 0 && given & !tiled.expand(held) == 0, "given ahead {given:#b} of held {held:#b}");
+        assert_eq!(tiled.first_shown(), None, "nothing shown before the upload");
+        assert_eq!(tiled.claim(1 << 2), 1 << 2, "a card write zeroes a level given ahead first");
+        tiled.unclaim(1 << 2);
+        let calls = STATS[6].load(Ordering::Relaxed);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, held, true);
+        rig.check("the upload's claim");
+        assert_eq!(STATS[6].load(Ordering::Relaxed), calls, "no mapping call at the submission");
+        assert!(changed && !waiting, "changed {changed}, waiting {waiting}");
+        assert_eq!(tiled.first_shown(), Some(2));
+        let upload = rig.filled(&layout, |level| level as u8 + 1);
+        let read = rig.round_trip(&texture, &layout, Some(&upload));
+        for (level, bytes) in read.iter().enumerate() {
+            let want = if tiled.has_tiles(level as u32) { level as u8 + 1 } else { 0 };
+            assert!(all(bytes, want), "given ahead: level {level} reads {bytes:?}, wanted {want}");
+        }
+        let (other, other_tiles) = rig.reserved(&desc);
+        assert_eq!(other_tiles.ahead_on(&rig.queue, &rig.device, &other, held, false), 0);
+        assert_eq!(other_tiles.given_bytes(), 0, "without room nothing is given ahead");
+    }
+
+    /// (ix, worldstream `VICTORY_TILES_JOIN`) Joining consecutive standard mip
+    /// levels and coalescing heap tile ranges passes the D3D12 debug layer
+    /// without errors and reads back every mapped level (including packed mips
+    /// and non-contiguous gaps) byte-for-byte.
+    fn levels_joined(rig: &mut Rig) {
+        rig.step = "step 9, joined tile regions and heap ranges (VICTORY_TILES_JOIN)";
+        for format in [DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC3_UNORM] {
+            let desc = Rig::desc(format, SIDE, LEVELS, true);
+            let (texture, tiled) = rig.reserved(&desc);
+            let layout = rig.footprints(&desc);
+            let upload = rig.filled(&layout, |level| level as u8 + 11);
+            // Map a contiguous tail (levels 2..end, including packed mips) with join=true.
+            let held = from_level(2);
+            {
+                let mut given = tiled.given.lock().unwrap();
+                let mapped = tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, held, true, false);
+                assert!(mapped != 0);
+                tiled.shown_locked(&given, held);
+            }
+            rig.check("joined tail mapped");
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            for (level, bytes) in read.iter().enumerate() {
+                let want = if tiled.has_tiles(level as u32) { level as u8 + 11 } else { 0 };
+                assert!(all(bytes, want), "joined tail format {}: level {level} reads {bytes:?}, wanted {want}", format.0);
+            }
+            // Now map level 0 (gap at level 1) then level 1 with join=true.
+            for extra in [1u32 << 0, 1u32 << 1] {
+                let mut given = tiled.given.lock().unwrap();
+                let mapped = tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, extra, true, false);
+                assert_eq!(mapped, extra);
+                tiled.shown_locked(&given, tiled.every_level());
+            }
+            rig.check("joined remaining levels mapped");
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            for (level, bytes) in read.iter().enumerate() {
+                assert!(all(bytes, level as u8 + 11), "joined whole format {}: level {level} reads {bytes:?}", format.0);
+            }
+            assert!(tiled.whole());
+        }
+    }
+
+    /// (x, worldstream `VICTORY_TILES_BATCH_SEND`) Enqueueing tile mappings onto
+    /// `victory-send` completes in FIFO order before any subsequent list that
+    /// uploads/reads the texture (after `send_thread::wait_idle()`), with zero
+    /// D3D12 debug layer errors and byte-for-byte readback across every level.
+    fn levels_batched_on_send_thread(rig: &mut Rig) {
+        rig.step = "step 10, tile mappings queued onto victory-send (VICTORY_TILES_BATCH_SEND)";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let (texture, tiled) = rig.reserved(&desc);
+        let layout = rig.footprints(&desc);
+        let upload = rig.filled(&layout, |level| level as u8 + 33);
+        let held = from_level(1);
+        let calls_before = STATS[6].load(Ordering::Relaxed);
+        {
+            let mut given = tiled.given.lock().unwrap();
+            let mapped = ahead::on_ahead(|| {
+                tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, held, true, true)
+            });
+            given.fresh |= mapped;
+            assert!(mapped != 0);
+        }
+        // As `Host::submit` does before executing lists (or FIFO inside victory-send):
+        crate::host::send_thread::wait_idle();
+        rig.check("batched tile mapping drained on victory-send");
+        assert!(STATS[6].load(Ordering::Relaxed) > calls_before, "mapping ran on victory-send");
+        // Upload claim sees tiles already mapped (no new UpdateTileMappings call).
+        let calls_after = STATS[6].load(Ordering::Relaxed);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, held, true);
+        assert_eq!(STATS[6].load(Ordering::Relaxed), calls_after, "no submission mapping call needed");
+        assert!(changed && !waiting);
+        let read = rig.round_trip(&texture, &layout, Some(&upload));
+        for (level, bytes) in read.iter().enumerate() {
+            let want = if tiled.has_tiles(level as u32) { level as u8 + 33 } else { 0 };
+            assert!(all(bytes, want), "batch_send: level {level} reads {bytes:?}, wanted {want}");
+        }
+    }
+
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.
     #[test]
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
@@ -1469,17 +1922,15 @@ void look() {
         a_level_on_several_ranges(&mut rig);
         a_full_card_keeps_new_levels_waiting(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
-        // The minimum level counts from the resource's level 0: kept, the
-        // moved view reads level 3 under a minimum of 3, as the view as
-        // asked does; lowered by the shift (as before), it reads level 2.
-        // Without a minimum, the moved view reads level 1 and the view as
-        // asked a level without tiles.
-        for (min_lod, keep, expected) in [(0.0, true, [32, 0]), (0.0, false, [32, 0]), (3.0, true, [64, 64]), (3.0, false, [48, 64])] {
-            let Some(read) = sample_resident_views(&mut rig, min_lod, keep) else {
+        levels_given_ahead(&mut rig);
+        levels_joined(&mut rig);
+        levels_batched_on_send_thread(&mut rig);
+        for (min_lod, expected) in [(0.0, [32, 0]), (3.0, [64, 64])] {
+            let Some(read) = sample_resident_views(&mut rig, min_lod) else {
                 eprintln!("the view test's shader or objects could not be made; that part was skipped");
                 break;
             };
-            assert_eq!(read, expected, "minimum level {min_lod}, kept {keep}");
+            assert_eq!(read, expected, "resource minimum LOD {min_lod}");
         }
         rig.step = "the end";
         rig.check("every step done");
@@ -1507,55 +1958,50 @@ void look() {
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
     }
 
-    /// The levels are clamped either way; the minimum level is lowered by the
-    /// shift (as before) or kept (`VICTORY_MIN_LOD_KEEP=1`), for 2D views and
-    /// 2D array views.
     #[test]
-    fn show_from_clamps_2d_and_2d_array_and_keeps_or_lowers_min_lod() {
-        for (keep, clamp_2d, clamp_arr) in [(false, 0.5, 0.0), (true, 3.5, 1.5)] {
-            let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: 5768,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 12,
-                        PlaneSlice: 0,
-                        ResourceMinLODClamp: 3.5,
-                    },
+    fn show_from_preserves_resource_min_lod_for_2d_and_2d_array() {
+        let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 12,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 3.5,
                 },
-            };
-            show_from_as(&mut srv2d, 3, 11, keep);
-            // SAFETY: `ViewDimension` is `TEXTURE2D`.
-            let v2d = unsafe { srv2d.Anonymous.Texture2D };
-            assert_eq!(v2d.MostDetailedMip, 3);
-            // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
-            assert_eq!(v2d.MipLevels, 8);
-            assert_eq!(v2d.ResourceMinLODClamp, clamp_2d, "kept {keep}");
+            },
+        };
+        show_from(&mut srv2d, 3, 11);
+        // SAFETY: `ViewDimension` is `TEXTURE2D`.
+        let v2d = unsafe { srv2d.Anonymous.Texture2D };
+        assert_eq!(v2d.MostDetailedMip, 3);
+        // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
+        assert_eq!(v2d.MipLevels, 8);
+        assert_eq!(v2d.ResourceMinLODClamp, 3.5);
 
-            let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: 5768,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 6,
-                        FirstArraySlice: 0,
-                        ArraySize: 1,
-                        PlaneSlice: 0,
-                        ResourceMinLODClamp: 1.5,
-                    },
+        let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 6,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 1.5,
                 },
-            };
-            show_from_as(&mut srv_arr, 2, 11, keep);
-            // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
-            let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
-            assert_eq!(varr.MostDetailedMip, 2);
-            assert_eq!(varr.MipLevels, 4);
-            assert_eq!(varr.ResourceMinLODClamp, clamp_arr, "kept {keep}");
-        }
+            },
+        };
+        show_from(&mut srv_arr, 2, 11);
+        // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
+        let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
+        assert_eq!(varr.MostDetailedMip, 2);
+        assert_eq!(varr.MipLevels, 4);
+        assert_eq!(varr.ResourceMinLODClamp, 1.5);
     }
 
     #[test]
@@ -1596,6 +2042,7 @@ void look() {
                 levels: vec![false, false],
                 packed: false,
                 runs: Vec::new(),
+                fresh: 0,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),

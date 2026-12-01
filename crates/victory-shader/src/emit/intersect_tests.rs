@@ -24,6 +24,9 @@ use crate::native::{
 use crate::resource::BvhNodes;
 use crate::{ShaderError, io, ir, resource, structure};
 
+mod nan_and_bounds;
+mod residency;
+
 /// Threads of one group, each with its own record.
 const THREADS: u32 = 32;
 /// Bytes of a thread's record: the node pointer (two dwords), the ray's
@@ -162,19 +165,13 @@ fn build(
     wide: bool,
     descriptor: Descriptor,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
-    build_compute_shader(&native(&program(wide, descriptor)))
-}
-
-/// `native`, a compute program, translated (the tests' own way: no container).
-pub(super) fn build_compute_shader(
-    native: &NativeProgram,
-) -> Result<(HostShader, resource::Resources), ShaderError> {
+    let native = native(&program(wide, descriptor));
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, native).expect("io::raise");
+    let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native,
+        native: &native,
         p: &p,
         st: &st,
         io: &io,
@@ -195,79 +192,14 @@ pub(super) fn build_compute_shader(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     Ok((shader, res))
-}
-
-/// A descriptor selected by a root constant supplies the address that a lane read broadcasts.
-#[test]
-fn a_heap_view_address_can_be_passed_through_a_lane_read() {
-    let mut program = native(&[
-        0xBE85_0380, // s_mov_b32 s5, 0
-        0xF408_0302,
-        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32 (output UAV)
-        0xBE87_0380, // s_mov_b32 s7, 0
-        0x8F04_8500, // s_lshl_b32 s4, s0, 5
-        0xF408_0203,
-        0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4 (view heap)
-        0x8709_FF09,
-        0x0000_FFFF, // s_and_b32 s9, s9, 0xffff
-        0x9090_8808, // s_lshr_b64 s[16:17], s[8:9], 8
-        0x7E02_0210, // v_mov_b32 v1, s16
-        0xD760_0003,
-        0x0001_0701, // v_readlane_b32 s3, v1, 3
-        0x7E04_0203, // v_mov_b32 v2, s3
-        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
-        0xE070_1000,
-        0x8003_0203, // buffer_store_dword v2, v3, s[12:15], 0 offen
-        0xBF81_0000, // s_endpgm
-    ]);
-    program.layout.push(RootParam {
-        root: RootType::ResourceHeap,
-        user_data: 6,
-        slot: 2,
-        ..program.layout[1]
-    });
-    program.io = StageIo::Cs(ComputeIo {
-        rsrc2: 7 << 1,
-        threads: [THREADS, 1, 1],
-    });
-    let (shader, _) = build_compute_shader(&program).expect("translates the lane read of a heap address");
-    assert_eq!(shader.root_srvs, [super::SLOT_STRIDES]);
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else { return };
-    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
-    let addresses = [0x12_3456_7800u64, 0x03_89ab_cd00];
-    let first = super::SLOT_VIEW_ADDRESSES_OFFSET as usize / 4;
-    let mut metadata = vec![0; first + 2 * addresses.len()];
-    for (index, address) in addresses.into_iter().enumerate() {
-        metadata[first + 2 * index] = address as u32;
-        metadata[first + 2 * index + 1] = (address >> 32) as u32;
-    }
-    for (index, address) in [(0, addresses[0]), (1, addresses[1]), (super::SLOT_STRIDES_COUNT, 0)] {
-        let mut user_data = vec![0; shader.user_data_dwords() as usize];
-        for u in &shader.user_data {
-            if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
-                user_data[u.index as usize] = index;
-            }
-        }
-        let out = host.dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(user_data)), (1, Root::View { srv: true, data: metadata.clone() })],
-                views: &[View::Buffer { data: &[0], stride: Stride::Raw }, View::RawUav(THREADS)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        ).expect("dispatch");
-        assert_eq!(out[0], [(address >> 8) as u32; THREADS as usize], "heap slot {index}");
-    }
-    eprintln!("ran on the hardware device: lane reads of two heap addresses and an out-of-range slot");
 }
 
 /// One thread's test: a node (by its index in the node list), the kind its
@@ -369,12 +301,6 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     let ids2 = [8, bvh::NONE, 24, 0x1fff_fffc];
     box_nodes.push((s.add(nodes::box32(ids2, around), 32), 5));
     box_nodes.push((s.add(nodes::box16(ids2, around), 16), 4));
-    // A child that is not there with inverted infinite bounds (the title's
-    // builder leaves such slots): every ray "enters" it at minus infinity.
-    let mut empty = lined;
-    empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
-    box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -527,19 +453,23 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
     let mut data = vec![0u32; (NODES / 4) as usize];
     for (t, case) in batch.iter().enumerate() {
         let Some((n, kind, ray)) = case else { continue };
-        let r = &mut data[t * (RECORD / 4) as usize..][..13];
         let pointer = (base >> 3) + u64::from(scene.pointer(*n, *kind));
-        (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
-        r[2] = ray.extent.to_bits();
-        for a in 0..3 {
-            r[3 + a] = ray.origin[a].to_bits();
-            r[6 + a] = ray.direction[a].to_bits();
-            r[9 + a] = ray.inverse[a].to_bits();
-        }
-        r[12] = 1;
+        ray_record(&mut data, t, pointer, ray);
     }
     data.extend(&scene.words);
     data
+}
+
+fn ray_record(data: &mut [u32], lane: usize, pointer: u64, ray: &Ray) {
+    let r = &mut data[lane * (RECORD / 4) as usize..][..13];
+    (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
+    r[2] = ray.extent.to_bits();
+    for a in 0..3 {
+        r[3 + a] = ray.origin[a].to_bits();
+        r[6 + a] = ray.direction[a].to_bits();
+        r[9 + a] = ray.inverse[a].to_bits();
+    }
+    r[12] = 1;
 }
 
 fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
@@ -735,6 +665,37 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
+/// With `VICTORY_BVH_NO_HIT=1` a node test over title memory lowers and
+/// validates, and reads nothing: the program asks the host neither for the
+/// directory of title memory nor for the list of pages it found no copy
+/// of, which it does without the switch (the test above).
+#[test]
+fn a_node_test_that_answers_no_hit_reads_nothing() {
+    for wide in [true, false] {
+        super::lower::intersect::TEST_NO_HIT.set(true);
+        let built = build(wide, WHOLE);
+        super::lower::intersect::TEST_NO_HIT.set(false);
+        let (shader, _) = built.expect("lowers with no hit");
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+        // And with it off again, as before.
+        let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
+        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+    }
+}
+
+/// `VICTORY_RT_HIT_ONLY`: a program the caller misses (`with_rays_missed`)
+/// answers no hit as with `VICTORY_BVH_NO_HIT`; the others walk.
+#[test]
+fn a_program_with_its_rays_missed_reads_nothing() {
+    for wide in [true, false] {
+        let (shader, _) = super::with_rays_missed(true, || build(wide, WHOLE)).expect("missed");
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        let (shader, _) = super::with_rays_missed(false, || build(wide, WHOLE)).expect("walks");
+        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
     }
 }
 

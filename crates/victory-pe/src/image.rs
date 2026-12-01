@@ -155,26 +155,14 @@ impl ImageInfo {
             })
             .collect();
 
-        // Validate section raw-data boundaries before accepting
-        // the PE image.
+        // A section without file bytes can still reserve virtual memory. For
+        // file-backed sections the raw extent must fit within the file bytes.
         for section in &sections {
-            if section.file_size == 0 {
-                continue;
-            }
-
-            let start = u64::from(section.file_offset);
-            let size = u64::from(section.file_size);
-
-            let Some(end) = start.checked_add(size) else {
+            if section.file_size != 0
+                && u64::from(section.file_offset) + u64::from(section.file_size) > data.len() as u64
+            {
                 return Err(PeError::Malformed(format!(
-                    "section '{}' has invalid raw-data bounds",
-                    section.name
-                )));
-            };
-
-            if end > data.len() as u64 {
-                return Err(PeError::Malformed(format!(
-                    "section '{}' extends beyond file bounds",
+                    "section '{}' extends past the file",
                     section.name
                 )));
             }
@@ -352,9 +340,8 @@ fn entries<'data>(
 fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>, PeError> {
     use object::read::{ExportFlags, ExportTarget as ReadTarget, NameOrOrdinal};
 
-    // The PE-specific table keeps one name per address-table slot, so two
-    // names sharing an ordinal lose all but the last one. The generic
-    // iterator yields every name, then the ordinal-only entries.
+    // Use the generic export iterator so every exported name sharing an
+    // address-table ordinal is preserved alongside ordinal-only entries.
     file.exports()
         .map_err(|e| PeError::Malformed(format!("export table: {e}")))?
         .map(|e| {
@@ -368,7 +355,6 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
                 NameOrOrdinal::Ordinal(_) => None,
             };
             let (rva, forward) = match e.target() {
-                // The generic iterator adds the image base to an address.
                 ReadTarget::Address { address } => {
                     (Some(address.wrapping_sub(image_base) as u32), None)
                 }
@@ -542,74 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_section_extending_beyond_file() {
-        // Create a synthetic PE image.
-        let mut data = synthetic_image(&vec![0u8; 0x200]);
-
-        // Remove the export directory to isolate section validation.
-        let opt = 0x58;
-        data[opt + 112..opt + 120].fill(0);
-
-        // Verify the baseline PE is accepted.
-        assert!(
-            ImageInfo::parse(&data).is_ok(),
-            "baseline synthetic image must be valid"
-        );
-
-        // The section header starts after the 240-byte optional header.
-        let sec = opt + 240;
-
-        // Declare 4096 bytes of raw section data.
-        // The actual file contains only 1024 bytes.
-        data[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
-
-        // Investigate whether the parser rejects this malformed image.
-        assert!(
-            ImageInfo::parse(&data).is_err(),
-            "section extends beyond physical file bounds"
-        );
-    }
-
-    #[test]
-    fn accepts_section_ending_at_file_boundary() {
-        let mut data = synthetic_image(&vec![0u8; 0x200]);
-
-        // Disable the export directory to isolate section validation.
-        let opt = 0x58;
-        data[opt + 112..opt + 120].fill(0);
-
-        // Raw section: offset 0x200 + size 0x200 = file length 0x400.
-        let info = ImageInfo::parse(&data);
-
-        assert!(
-            info.is_ok(),
-            "section ending exactly at EOF should be accepted"
-        );
-    }
-
-    #[test]
-    fn accepts_section_with_zero_raw_size() {
-        let mut data = synthetic_image(&vec![0u8; 0x200]);
-
-        // Disable the export directory.
-        let opt = 0x58;
-        data[opt + 112..opt + 120].fill(0);
-
-        // Section header begins after the optional header.
-        let sec = opt + 240;
-
-        // A section may occupy virtual memory without having raw data.
-        data[sec + 16..sec + 20].copy_from_slice(&0u32.to_le_bytes());
-
-        let info = ImageInfo::parse(&data);
-
-        assert!(
-            info.is_ok(),
-            "section with zero raw size should be accepted"
-        );
-    }
-
-    #[test]
     fn unused_export_slots_are_not_exports() {
         // Ordinal base 1; three address slots: "alpha", an unused hole (0),
         // and "gamma". The Windows loader treats address 0 as "not exported".
@@ -651,19 +569,16 @@ mod tests {
 
     #[test]
     fn every_name_of_a_shared_ordinal_survives() {
-        // Two names for address slot 0, one for slot 1. The PE-specific
-        // export table keeps only one name per slot, so "alpha" would be
-        // lost; the generic iterator keeps both.
         let mut body = vec![0u8; 0x100];
         let put32 =
             |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        put32(&mut body, 12, 0x1040); // name of the DLL
-        put32(&mut body, 16, 1); // ordinal base
-        put32(&mut body, 20, 2); // number of functions
-        put32(&mut body, 24, 3); // number of names
-        put32(&mut body, 28, 0x1028); // address table
-        put32(&mut body, 32, 0x1034); // name pointer table
-        put32(&mut body, 36, 0x1044); // name ordinal table
+        put32(&mut body, 12, 0x1040);
+        put32(&mut body, 16, 1);
+        put32(&mut body, 20, 2);
+        put32(&mut body, 24, 3);
+        put32(&mut body, 28, 0x1028);
+        put32(&mut body, 32, 0x1034);
+        put32(&mut body, 36, 0x1044);
         put32(&mut body, 0x28, 0x1200);
         put32(&mut body, 0x2C, 0x1204);
         put32(&mut body, 0x34, 0x1050);
@@ -691,5 +606,22 @@ mod tests {
                 (Some("gamma"), 2, Some(0x1204)),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_section_extending_beyond_file_and_accepts_zero_or_eof() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + 112..opt + 120].fill(0);
+        assert!(ImageInfo::parse(&data).is_ok());
+
+        let sec = opt + 240;
+        let mut bad = data.clone();
+        bad[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(ImageInfo::parse(&bad).is_err());
+
+        let mut zero = data;
+        zero[sec + 16..sec + 20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(ImageInfo::parse(&zero).is_ok());
     }
 }

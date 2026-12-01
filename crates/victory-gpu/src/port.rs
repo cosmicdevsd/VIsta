@@ -187,7 +187,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
     }
-    if first > at || first + bytes < end || offset % K64 != 0 {
+    if first > at || first + bytes < end || !offset.is_multiple_of(K64) {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
     // SAFETY: the section of a view the title has; the runtime keeps its
@@ -326,7 +326,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe_1c80_0000, 0x1000));
+        assert!(!low(0xe1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 
@@ -337,7 +337,6 @@ mod tests {
     /// buffer in the stretch is placed in the same region.
     #[test]
     fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
-        let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
         if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
             return;
@@ -387,6 +386,7 @@ mod tests {
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
             // The title's views may change under the heap.
+            crate::test_d3d12_debug::assert_clean(&device, "port::place_in");
             drop((placed, second));
             forget(base as usize, 8 * K);
             for view in views {

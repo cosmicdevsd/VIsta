@@ -16,8 +16,6 @@ use crate::{
     descriptor, dxgi, fence, frame, list, pipeline, query, queue, resource, root, signature,
 };
 
-mod deserialize;
-
 /// What D3D returns when none of the requested feature levels is supported.
 const UNSUPPORTED: HRESULT = 0x887A_0004_u32 as i32;
 
@@ -348,28 +346,54 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`, `DeserializeGraphicsPipelineStateX`
-/// and `DeserializeComputePipelineStateX`) while `VICTORY_PSO_DESERIALIZE` is
-/// off ([`deserialize`]). The title calls both (title+0x2477578 and
-/// title+0x24800d5) as `(this, description, interface id, out)`, asks for
-/// `ID3D12PipelineState`, and on success keeps the object `out` names and
-/// draws with it; on failure it skips that pipeline of its list, silently.
-/// The calls fail with `out` null, and the first ones log the description's
-/// words and what its first word points at.
-/// shortcut: not implemented here. Answering `S_OK` without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+/// Device method 0x128 (`GetDeviceRemovedReason`): reports the host device's
+/// removal status instead of returning `E_NOTIMPL` on a healthy device.
+extern "system" fn removed_reason(_: This) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(host) = crate::host::host() {
+        // SAFETY: the host owns the live device while its removal status is queried.
+        if let Err(error) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return error.code().0;
+        }
+    }
+    S_OK
+}
+
+/// Device method 0x1c8 asks for a pipeline state. The description is
+/// still unknown. Keep the first samples so its layout can be identified.
+extern "system" fn unknown_pipeline(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::pieces_diag::call(desc);
+    #[cfg(windows)]
+    crate::pieces_dump::call(desc);
+    crate::pipeline::native_retry::refused(crate::pipeline::native_retry::Slot::Graphics, desc);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
+    }
+    // `VICTORY_PIPELINE_PIECES=1`: 0x1c8 makes the graphics pipeline from the loose pieces the
+    // description names (`pipeline::pieces`, from trustno1-coder/VIctory-NVIDIA #18); one it
+    // does not understand well enough to draw right is refused with its reason (logged once
+    // a reason) and answered as before.
+    #[cfg(windows)]
+    if crate::pipeline::pieces::enabled() {
+        match crate::pipeline::pieces::graphics(desc, _iid, out) {
+            Ok(answer) => {
+                crate::pieces_log::pieces_outcome(calls, Ok(()));
+                return answer;
+            }
+            Err(why) => {
+                crate::pieces_dump::refused(desc, why);
+                crate::pieces_log::pieces_outcome(calls, Err(why));
+            }
+        }
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -391,47 +415,14 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             .as_ref()
             .and_then(|w| words(w[0] as usize));
         tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
+            slot = "0x1c8",
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
-        // Diagnostic: `VICTORY_PSO_DUMP=<dir>` writes the description and every block it names
-        // as (title address, byte count), to learn what the method is given.
-        #[cfg(windows)]
-        if let (Some(dir), Some(w)) = (std::env::var_os("VICTORY_PSO_DUMP"), description.as_ref()) {
-            let dir = std::path::Path::new(&dir);
-            let _ = std::fs::create_dir_all(dir);
-            let stem = format!("{SLOT:x}-{calls:05}");
-            let mut text = format!("{w:x?}\n");
-            for k in 1..w.len() - 1 {
-                let (at, len) = (w[k], w[k + 1]);
-                if (0x1_0000_0000..0x100_0000_0000).contains(&at) && (1..=0x10_0000).contains(&len) {
-                    let mut bytes = vec![0u8; len as usize];
-                    let got = crate::host::read_there(at as *const u8, &mut bytes);
-                    let head: String = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
-                    text.push_str(&format!("word {k}: {at:#x} {len:#x} read {got} head {head}\n"));
-                    let _ = std::fs::write(dir.join(format!("{stem}-w{k}-{at:x}.bin")), &bytes);
-                }
-            }
-            let _ = std::fs::write(dir.join(format!("{stem}.txt")), text);
-        }
     }
     E_NOTIMPL
-}
-
-/// The host device's state: the console's device is removed when the host's is
-/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
-extern "system" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
-    if let Some(host) = crate::host::host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
-        }
-    }
-    S_OK
 }
 
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
@@ -471,10 +462,11 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = deserialize::create_graphics as *const (); // 0x1c8
+    f[55] = crate::pieces_log::derived as *const (); // 0x1b8
+    f[57] = unknown_pipeline as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = deserialize::create_compute as *const (); // 0x218
+    f[67] = pipeline::cached_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -619,5 +611,12 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn device_removed_reason_reports_ok_on_healthy_device() {
+        let this = super::device();
+        let method = slot::<extern "system" fn(This) -> HRESULT>(this, 0x128);
+        assert_eq!(method(this), S_OK);
     }
 }

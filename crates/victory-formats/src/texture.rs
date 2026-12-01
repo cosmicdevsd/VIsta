@@ -14,7 +14,10 @@
 //! `GetMipTailDim`, `GetMaxNumMipsInTail`, `HwlComputeSurfaceInfoLinear`,
 //! `ComputeSurfaceAddrFromCoordMacroTiled`), and the 256-byte micro tile
 //! patterns in `MICRO` from `gfx10SwizzlePattern.h` (the RB+ tables, as on
-//! RDNA2). addrlib carries this notice:
+//! RDNA2). The pipe and bank XOR modes' addressing (`Layout::for_gpu`,
+//! `texture/patterns.rs`) is ported from MiamiGame/XTP (GPL-3.0-or-later,
+//! commit 00c60fb), which generated the patterns from addrlib's tables.
+//! addrlib carries this notice:
 //!
 //! Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
 //! SPDX-License-Identifier: MIT
@@ -30,13 +33,35 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::OnceLock;
-
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
 
 impl Swizzle {
+    /// The mode's name as addrlib writes it, without `ADDR_SW_` (`"?"` for
+    /// a number GFX10 has no mode for). (fxceless/victory-fork 3461f52faa.)
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            0 => "LINEAR",
+            1 => "256B_S",
+            2 => "256B_D",
+            5 => "4KB_S",
+            6 => "4KB_D",
+            9 => "64KB_S",
+            10 => "64KB_D",
+            17 => "64KB_S_T",
+            18 => "64KB_D_T",
+            21 => "4KB_S_X",
+            22 => "4KB_D_X",
+            23 => "4KB_R_X",
+            24 => "64KB_Z_X",
+            25 => "64KB_S_X",
+            26 => "64KB_D_X",
+            27 => "64KB_R_X",
+            _ => "?",
+        }
+    }
+
     pub const LINEAR: Swizzle = Swizzle(0);
     pub const SW_256B_S: Swizzle = Swizzle(1);
     pub const SW_256B_D: Swizzle = Swizzle(2);
@@ -85,121 +110,91 @@ impl Swizzle {
     }
 }
 
-/// What a texture description's layout field asks for, as the console's
-/// layout library reads it: 0 "pick one", 1 row major, 2 and 3 the 64 KiB
-/// layouts of reserved (tiled) resources, or `0x100 | swizzle mode` (modes
-/// 0 to 0x1f), optionally with a bank rotation index in bits 12 to 15.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayoutKind {
-    Pick,
-    RowMajor,
-    /// A reserved resource whose swizzle the library chooses.
-    Reserved,
-    /// A reserved resource in the standard swizzle.
-    ReservedStandard,
-    Mode(Swizzle),
+/// The GPU's pipe and packer counts (log2), from its address configuration
+/// (`GB_ADDR_CONFIG`): the addresses of the XOR modes depend on them, the
+/// others' do not. Pipe interleave is 256 bytes on every console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pipes {
+    pub pipes_log2: u32,
+    pub packers_log2: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LayoutField {
-    pub kind: LayoutKind,
-    /// Index from bits 12 to 15; 0 when absent.
-    pub bank_rotation: u8,
+impl Pipes {
+    /// Xbox Series X: 32 pipes, 8 packers.
+    pub const SERIES_X: Pipes = Pipes { pipes_log2: 5, packers_log2: 3 };
+    /// Xbox Series S: 8 pipes, 4 packers.
+    pub const SERIES_S: Pipes = Pipes { pipes_log2: 3, packers_log2: 2 };
 }
 
-impl LayoutField {
-    /// Reads a layout field. `None` for values the library rejects: bits
-    /// outside the mode mask, a mode above 0x1f, a rotation without a mode.
-    ///
-    /// `VICTORY_XG_KIT_LAYOUTS=0` brings back the older reading (0, 1 and
-    /// `0x100..=0x1ff`, no reserved layouts, no rotation); the default is on.
-    pub fn parse(raw: u32) -> Option<LayoutField> {
-        static KIT: OnceLock<bool> = OnceLock::new();
-        let kit = *KIT
-            .get_or_init(|| std::env::var_os("VICTORY_XG_KIT_LAYOUTS").is_none_or(|v| v != "0"));
-        Self::parse_with(raw, kit)
-    }
+#[rustfmt::skip]
+mod patterns;
 
-    pub fn parse_with(raw: u32, kit: bool) -> Option<LayoutField> {
-        let plain = |kind| {
-            Some(LayoutField {
-                kind,
-                bank_rotation: 0,
-            })
-        };
-        if !kit {
-            return match raw {
-                0 => plain(LayoutKind::Pick),
-                1 => plain(LayoutKind::RowMajor),
-                l if l & !0xff == 0x100 => plain(LayoutKind::Mode(Swizzle(l & 0xff))),
-                _ => None,
-            };
-        }
-        let bank_rotation = (raw >> 12 & 0xf) as u8;
-        let low = raw & 0xfff;
-        if raw >> 16 != 0 || low & !0x11f != 0 {
-            return None;
-        }
-        let kind = match low {
-            0 => LayoutKind::Pick,
-            1 => LayoutKind::RowMajor,
-            2 => LayoutKind::Reserved,
-            3 => LayoutKind::ReservedStandard,
-            l if l & 0x100 != 0 => LayoutKind::Mode(Swizzle(l & 0x1f)),
-            _ => return None,
-        };
-        // The rotation belongs to a swizzle mode's field only.
-        if bank_rotation != 0 && !matches!(kind, LayoutKind::Mode(_)) {
-            return None;
-        }
-        Some(LayoutField {
-            kind,
-            bank_rotation,
-        })
-    }
+/// A block's swizzle pattern (generated in `patterns.rs`): for each address
+/// bit inside the block, low to high, the element coordinate bits whose
+/// parity it takes ([`x`], [`y`] and [`z`] bits; 0 for the bytes inside an
+/// element). Coordinates above the block take part in the XOR modes.
+struct Pattern {
+    swizzle: Swizzle,
+    /// The 3D pattern of a thick block; else z is the array or depth slice.
+    thick: bool,
+    /// The configuration an XOR mode's pattern is for; `None` for the modes
+    /// without XOR, whose patterns hold for every one.
+    pipes: Option<Pipes>,
+    element_log2: u32,
+    bits: &'static [u64],
+}
 
-    /// The swizzle mode the layout library takes for a new texture of this
-    /// dimension: `None` when it makes no texture (a reserved 1D one).
-    pub fn resolve(self, dimension: Dimension, depth: bool, target: bool) -> Option<Swizzle> {
-        match self.kind {
-            LayoutKind::RowMajor => Some(Swizzle::LINEAR),
-            LayoutKind::Mode(s) => Some(s),
-            LayoutKind::Pick | LayoutKind::Reserved | LayoutKind::ReservedStandard => {
-                self.suggest(dimension, depth, target)
+/// Coordinate bits of a pattern's address bit: x in bits 0-15, y 16-31, z
+/// 32-47.
+const fn x(bit: u32) -> u64 {
+    1 << bit
+}
+
+const fn y(bit: u32) -> u64 {
+    1 << (16 + bit)
+}
+
+const fn z(bit: u32) -> u64 {
+    1 << (32 + bit)
+}
+
+/// Bits of a coordinate: every extent is below 2^14 ([`MAX_EXTENT`]).
+const COORD_BITS: usize = 14;
+
+/// For each axis and coordinate bit, the address bits inside a block it
+/// flips: a pattern's address bits read the other way round.
+type Flips = [[u32; COORD_BITS]; 3];
+
+/// The pattern of an XOR mode on `pipes`, if this module has it (all but
+/// `4KB_R_X`, for which addrlib has none).
+fn flips(swizzle: Swizzle, thick: bool, element_log2: u32, pipes: Pipes) -> Option<Flips> {
+    let p = patterns::PATTERNS.iter().find(|p| {
+        p.swizzle == swizzle
+            && p.thick == thick
+            && p.element_log2 == element_log2
+            && p.pipes.is_none_or(|q| q == pipes)
+    })?;
+    let mut flips = [[0; COORD_BITS]; 3];
+    for (bit, &coords) in p.bits.iter().enumerate() {
+        for (axis, f) in flips.iter_mut().enumerate() {
+            let mask = (coords >> (16 * axis)) & 0xffff;
+            for (c, f) in f.iter_mut().enumerate() {
+                if mask >> c & 1 != 0 {
+                    *f |= 1 << bit;
+                }
             }
         }
     }
+    Some(flips)
+}
 
-    /// The mode `XGSuggestSwizzleMode` answers: for a reserved layout the
-    /// 64 KiB `_T` kind, else by use (linear for 1D, the XOR depth and
-    /// render modes for targets, else 4 KiB standard).
-    ///
-    /// shortcut: the library's own table for the reserved case is not
-    /// known (the kit only says the answer is a `_T` mode); GFX10 has the
-    /// standard `_T` mode, so it is the answer whatever the use. Revisit
-    /// with a run of the real library.
-    pub fn suggest(self, dimension: Dimension, depth: bool, target: bool) -> Option<Swizzle> {
-        if self.reserved() {
-            return (dimension != Dimension::Tex1d).then_some(Swizzle::SW_64KB_S_T);
-        }
-        Some(if dimension == Dimension::Tex1d {
-            Swizzle::LINEAR
-        } else if depth {
-            Swizzle::SW_64KB_Z_X
-        } else if target {
-            Swizzle::SW_64KB_R_X
-        } else {
-            Swizzle::SW_4KB_S
-        })
-    }
-
-    /// Whether the layout asks for a reserved (tiled) resource.
-    pub fn reserved(self) -> bool {
-        matches!(
-            self.kind,
-            LayoutKind::Reserved | LayoutKind::ReservedStandard
-        )
-    }
+/// The XOR of the address bits a coordinate's set bits flip.
+fn flip(flips: &[u32; COORD_BITS], c: u32) -> u32 {
+    flips
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| c >> bit & 1 != 0)
+        .fold(0, |acc, (_, &f)| acc ^ f)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,272 +288,43 @@ pub struct Layout {
     /// The first mip in the tail; `mips.len()` without one.
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
-    /// Byte offsets inside a block for each coordinate, per axis.
-    /// Empty for linear and unsupported modes.
-    pattern: &'static SwizzlePattern,
-    /// The XOR mode's address bits, set by [`Layout::configure_xor`].
-    xor: Option<&'static XorPattern>,
+    /// Byte offsets inside a block of each element coordinate bit, per
+    /// axis; empty for linear and unsupported modes.
+    pattern: std::borrow::Cow<'static, [Vec<u32>; 3]>,
+    /// The XOR modes' pattern, by coordinate bit, when the layout was made
+    /// by [`Layout::for_gpu`]; `None` otherwise (and `pattern` is empty).
+    flips: Option<Flips>,
+    /// The base swizzle (addrlib's `pipeBankXor`) as it lands in a block's
+    /// offset: pipe bits, then bank bits, XORed in from address bit 8.
+    xor: u32,
+    /// The runs of each mip's rows of a swizzle with flips, once found
+    /// (`VICTORY_DETILE_RUN_CACHE`, [`set_run_cache`]).
+    runs: RunCache,
 }
 
-/// GFX10.3 pipe and packer configurations of the two Series consoles:
-/// Series S has 8 pipes and 4 packers, Series X 32 and 8. The XOR modes
-/// (`_X`, `_T`) spread a texture over the pipes, so their addresses differ
-/// between the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipeConfig {
-    Pipes8Packers4,
-    Pipes32Packers8,
+/// A row's runs: (tiled offset, linear offset, bytes) ([`Layout::walk`]).
+type Runs = Vec<(u64, usize, usize)>;
+
+/// Per mip, the runs [`Layout::walk`] finds for a swizzle with flips: they
+/// depend on the mip alone (not the slice, the row or what is copied), so a
+/// texture refreshed again, or one with many slices, finds them once. Derived
+/// from the layout, so no part of its equality; clones share it.
+#[derive(Debug, Clone, Default)]
+struct RunCache(std::sync::Arc<[std::sync::OnceLock<Runs>]>);
+
+impl RunCache {
+    fn new(mips: usize) -> RunCache {
+        RunCache((0..mips).map(|_| std::sync::OnceLock::new()).collect())
+    }
 }
 
-/// One address bit of an XOR mode: the x, y and z (array slice, or depth
-/// for 3D) element coordinate bits whose XOR gives it.
-type XorBit = [u16; 3];
-/// The low 16 address bits of a block (4 KiB modes use 12).
-type XorPattern = [XorBit; 16];
-
-/// The XOR mode patterns, by console, mode ([`xor_family`]) and log2 of the
-/// element size: addrlib's RB+ single-sample `ADDR_SW_PATINFO` rows for
-/// the console's pipes and packers, expanded from `GFX10_SW_PATTERN_NIBBLE01`
-/// to `NIBBLE4` (`GetSwizzlePatternFromPatternInfo`), all from
-/// `gfx10SwizzlePattern.h`. Each mode's table is named in its comment.
-#[rustfmt::skip]
-static XOR_PATTERNS: [[[XorPattern; 5]; 12]; 2] = [
-    // Series S: addrlib's "8 pipes (4 PKRs)" rows.
-    [
-        // 4KB_S_X (GFX10_SW_4K_S_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0002], [0x0010, 0x0008, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0002], [0x0008, 0x0008, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 4KB_D_X (GFX10_SW_4K_D_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0002], [0x0010, 0x0008, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0002], [0x0008, 0x0008, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 64KB_S_T (GFX10_SW_64K_S_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0000], [0x0020, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0000], [0x0020, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0000], [0x0010, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0000], [0x0010, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0000], [0x0008, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_D_T (GFX10_SW_64K_D_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0000], [0x0020, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0000], [0x0020, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0000], [0x0010, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0000], [0x0010, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0000], [0x0008, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_Z_X (GFX10_SW_64K_Z_X_1xaa_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0040, 0x0000, 0x0000], [0x0200, 0x0040, 0x0000], [0x0080, 0x0100, 0x0000], [0x0100, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0000, 0x0008, 0x0000], [0x0020, 0x0000, 0x0000], [0x0040, 0x0100, 0x0000], [0x0100, 0x0040, 0x0000], [0x0080, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0020, 0x0100, 0x0000], [0x0040, 0x0080, 0x0000], [0x0080, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000], [0x0020, 0x0080, 0x0000], [0x0040, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0080, 0x0000], [0x0040, 0x0008, 0x0000], [0x0020, 0x0040, 0x0000]],
-        ],
-        // 64KB_S_X (GFX10_SW_64K_S_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0002], [0x0010, 0x0008, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0002], [0x0008, 0x0008, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_D_X (GFX10_SW_64K_D_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0002], [0x0010, 0x0008, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0002], [0x0008, 0x0008, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_R_X (GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0040, 0x0000, 0x0000], [0x0200, 0x0040, 0x0000], [0x0080, 0x0100, 0x0000], [0x0100, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0000, 0x0008, 0x0000], [0x0020, 0x0000, 0x0000], [0x0040, 0x0100, 0x0000], [0x0100, 0x0040, 0x0000], [0x0080, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0020, 0x0100, 0x0000], [0x0040, 0x0080, 0x0000], [0x0080, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000], [0x0020, 0x0080, 0x0000], [0x0040, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0002], [0x0020, 0x0020, 0x0001], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0080, 0x0000], [0x0040, 0x0008, 0x0000], [0x0020, 0x0040, 0x0000]],
-        ],
-        // 4KB_S3_X (GFX10_SW_4K_S3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0020, 0x0004, 0x0020], [0x0008, 0x0010, 0x0010], [0x0010, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0010, 0x0004, 0x0020], [0x0004, 0x0010, 0x0010], [0x0008, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0004, 0x0010], [0x0004, 0x0010, 0x0008], [0x0008, 0x0008, 0x0004], [0x0000, 0x0008, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0002, 0x0010], [0x0004, 0x0008, 0x0008], [0x0008, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0008, 0x0002, 0x0010], [0x0002, 0x0008, 0x0008], [0x0004, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 64KB_S3_T (GFX10_SW_64K_S3_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0020, 0x0004, 0x0000], [0x0008, 0x0010, 0x0010], [0x0010, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0010], [0x0008, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0004, 0x0000], [0x0004, 0x0010, 0x0008], [0x0008, 0x0008, 0x0004], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0002, 0x0000], [0x0004, 0x0008, 0x0008], [0x0008, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0008, 0x0002, 0x0000], [0x0002, 0x0008, 0x0008], [0x0004, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-        // 64KB_S3_X (GFX10_SW_64K_S3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0020, 0x0004, 0x0020], [0x0008, 0x0010, 0x0010], [0x0010, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0010, 0x0004, 0x0020], [0x0004, 0x0010, 0x0010], [0x0008, 0x0008, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0004, 0x0010], [0x0004, 0x0010, 0x0008], [0x0008, 0x0008, 0x0004], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0002, 0x0010], [0x0004, 0x0008, 0x0008], [0x0008, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0008, 0x0002, 0x0010], [0x0002, 0x0008, 0x0008], [0x0004, 0x0004, 0x0004], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-        // 64KB_D3_X (GFX10_SW_64K_D3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0002], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0000], [0x0020, 0x0020, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0000, 0x0000, 0x0008], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0004], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0000], [0x0020, 0x0024, 0x0000], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0002], [0x0040, 0x0050, 0x0000], [0x0010, 0x0010, 0x0000], [0x0020, 0x0024, 0x0000], [0x0000, 0x0000, 0x0004], [0x0000, 0x0008, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0040, 0x0050, 0x0008], [0x0010, 0x0010, 0x0000], [0x0020, 0x0022, 0x0000], [0x0000, 0x0000, 0x0004], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0040, 0x0050, 0x0008], [0x0010, 0x0012, 0x0000], [0x0022, 0x0020, 0x0000], [0x0000, 0x0000, 0x0004], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-    ],
-    // Series X: addrlib's "32 pipes (8 PKRs)" rows.
-    [
-        // 4KB_S_X (GFX10_SW_4K_S_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0010, 0x0000], [0x0010, 0x0080, 0x0000], [0x0040, 0x0020, 0x0004], [0x0020, 0x0040, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000], [0x0010, 0x0040, 0x0000], [0x0040, 0x0010, 0x0004], [0x0020, 0x0020, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0008, 0x0040, 0x0000], [0x0020, 0x0010, 0x0004], [0x0010, 0x0020, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0040, 0x0004, 0x0000], [0x0008, 0x0020, 0x0000], [0x0020, 0x0008, 0x0004], [0x0010, 0x0010, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0020, 0x0004, 0x0000], [0x0004, 0x0020, 0x0000], [0x0010, 0x0008, 0x0004], [0x0008, 0x0010, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 4KB_D_X (GFX10_SW_4K_D_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0010, 0x0000], [0x0010, 0x0080, 0x0000], [0x0040, 0x0020, 0x0004], [0x0020, 0x0040, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000], [0x0010, 0x0040, 0x0000], [0x0040, 0x0010, 0x0004], [0x0020, 0x0020, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0040, 0x0008, 0x0000], [0x0008, 0x0040, 0x0000], [0x0020, 0x0010, 0x0004], [0x0010, 0x0020, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0040, 0x0004, 0x0000], [0x0008, 0x0020, 0x0000], [0x0020, 0x0008, 0x0004], [0x0010, 0x0010, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0020, 0x0004, 0x0000], [0x0004, 0x0020, 0x0000], [0x0010, 0x0008, 0x0004], [0x0008, 0x0010, 0x0002], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 64KB_S_T (GFX10_SW_64K_S_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0080, 0x0020, 0x0000], [0x0020, 0x0080, 0x0000], [0x0040, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0080, 0x0010, 0x0000], [0x0020, 0x0040, 0x0000], [0x0040, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0000], [0x0020, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0000], [0x0020, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0000], [0x0010, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_D_T (GFX10_SW_64K_D_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0080, 0x0020, 0x0000], [0x0020, 0x0080, 0x0000], [0x0040, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000], [0x0080, 0x0010, 0x0000], [0x0020, 0x0040, 0x0000], [0x0040, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0010, 0x0000], [0x0010, 0x0040, 0x0000], [0x0020, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0040, 0x0008, 0x0000], [0x0010, 0x0020, 0x0000], [0x0020, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0020, 0x0008, 0x0000], [0x0008, 0x0020, 0x0000], [0x0010, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_Z_X (GFX10_SW_64K_Z_X_1xaa_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0002], [0x0040, 0x0020, 0x0001], [0x0020, 0x0040, 0x0000], [0x0040, 0x0040, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000], [0x0100, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0002], [0x0040, 0x0020, 0x0001], [0x0020, 0x0040, 0x0000], [0x0040, 0x0040, 0x0000], [0x0000, 0x0008, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0002], [0x0040, 0x0020, 0x0001], [0x0020, 0x0040, 0x0000], [0x0040, 0x0040, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0040, 0x0040, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0008, 0x0040, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0040, 0x0008, 0x0000]],
-        ],
-        // 64KB_S_X (GFX10_SW_64K_S_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0100, 0x0010, 0x0000], [0x0010, 0x0100, 0x0000], [0x0080, 0x0020, 0x0004], [0x0020, 0x0080, 0x0002], [0x0040, 0x0040, 0x0001], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0100, 0x0008, 0x0000], [0x0010, 0x0080, 0x0000], [0x0080, 0x0010, 0x0004], [0x0020, 0x0040, 0x0002], [0x0040, 0x0020, 0x0001], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000], [0x0008, 0x0080, 0x0000], [0x0040, 0x0010, 0x0004], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0080, 0x0004, 0x0000], [0x0008, 0x0040, 0x0000], [0x0040, 0x0008, 0x0004], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0040, 0x0004, 0x0000], [0x0004, 0x0040, 0x0000], [0x0020, 0x0008, 0x0004], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_D_X (GFX10_SW_64K_D_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0100, 0x0010, 0x0000], [0x0010, 0x0100, 0x0000], [0x0080, 0x0020, 0x0004], [0x0020, 0x0080, 0x0002], [0x0040, 0x0040, 0x0001], [0x0040, 0x0000, 0x0000], [0x0000, 0x0080, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0100, 0x0008, 0x0000], [0x0010, 0x0080, 0x0000], [0x0080, 0x0010, 0x0004], [0x0020, 0x0040, 0x0002], [0x0040, 0x0020, 0x0001], [0x0040, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0080, 0x0008, 0x0000], [0x0008, 0x0080, 0x0000], [0x0040, 0x0010, 0x0004], [0x0010, 0x0040, 0x0002], [0x0020, 0x0020, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0040, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0080, 0x0004, 0x0000], [0x0008, 0x0040, 0x0000], [0x0040, 0x0008, 0x0004], [0x0010, 0x0020, 0x0002], [0x0020, 0x0010, 0x0001], [0x0020, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0040, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0040, 0x0004, 0x0000], [0x0004, 0x0040, 0x0000], [0x0020, 0x0008, 0x0004], [0x0008, 0x0020, 0x0002], [0x0010, 0x0010, 0x0001], [0x0010, 0x0000, 0x0000], [0x0000, 0x0020, 0x0000], [0x0020, 0x0000, 0x0000]],
-        ],
-        // 64KB_R_X (GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0140, 0x0100, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0000, 0x0000], [0x0100, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0140, 0x0100, 0x0000], [0x0000, 0x0008, 0x0000], [0x0000, 0x0040, 0x0000], [0x0080, 0x0080, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0140, 0x0100, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0080, 0x0040, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0140, 0x0100, 0x0000], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0080, 0x0008, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0002, 0x0000], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0004], [0x0040, 0x0020, 0x0002], [0x0020, 0x0040, 0x0001], [0x0108, 0x0100, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0004, 0x0000], [0x0040, 0x0008, 0x0000]],
-        ],
-        // 4KB_S3_X (GFX10_SW_4K_S3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0040, 0x0004, 0x0040], [0x0008, 0x0020, 0x0020], [0x0020, 0x0010, 0x0008], [0x0010, 0x0008, 0x0010], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0020, 0x0004, 0x0040], [0x0004, 0x0020, 0x0020], [0x0010, 0x0010, 0x0008], [0x0008, 0x0008, 0x0010], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0020, 0x0004, 0x0020], [0x0004, 0x0020, 0x0010], [0x0010, 0x0010, 0x0004], [0x0008, 0x0008, 0x0008], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0020, 0x0002, 0x0020], [0x0004, 0x0010, 0x0010], [0x0010, 0x0008, 0x0004], [0x0008, 0x0004, 0x0008], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0010, 0x0002, 0x0020], [0x0002, 0x0010, 0x0010], [0x0008, 0x0008, 0x0004], [0x0004, 0x0004, 0x0008], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000]],
-        ],
-        // 64KB_S3_T (GFX10_SW_64K_S3_T_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0000, 0x0004, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0020, 0x0008, 0x0000], [0x0010, 0x0010, 0x0010], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0010, 0x0008, 0x0000], [0x0008, 0x0010, 0x0010], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0004, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0010, 0x0008, 0x0000], [0x0008, 0x0010, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0010, 0x0004, 0x0000], [0x0008, 0x0008, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0008, 0x0004, 0x0000], [0x0004, 0x0008, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-        // 64KB_S3_X (GFX10_SW_64K_S3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0080, 0x0004, 0x0080], [0x0008, 0x0040, 0x0040], [0x0040, 0x0020, 0x0008], [0x0020, 0x0008, 0x0020], [0x0010, 0x0010, 0x0010], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0020, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0040, 0x0004, 0x0080], [0x0004, 0x0040, 0x0040], [0x0020, 0x0020, 0x0008], [0x0010, 0x0008, 0x0020], [0x0008, 0x0010, 0x0010], [0x0000, 0x0000, 0x0010], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0040, 0x0004, 0x0040], [0x0004, 0x0040, 0x0020], [0x0020, 0x0020, 0x0004], [0x0010, 0x0008, 0x0010], [0x0008, 0x0010, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0010, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0040, 0x0002, 0x0040], [0x0004, 0x0020, 0x0020], [0x0020, 0x0010, 0x0004], [0x0010, 0x0004, 0x0010], [0x0008, 0x0008, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0010, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0020, 0x0002, 0x0040], [0x0002, 0x0020, 0x0020], [0x0010, 0x0010, 0x0004], [0x0008, 0x0004, 0x0010], [0x0004, 0x0008, 0x0008], [0x0000, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-        // 64KB_D3_X (GFX10_SW_64K_D3_X_RBPLUS_PATINFO)
-        [
-            [[0x0001, 0x0000, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0002], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0004], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0000], [0x0040, 0x0024, 0x0000], [0x0020, 0x0040, 0x0000], [0x0080, 0x0000, 0x0008], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010]],
-            [[0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0004], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0000], [0x0040, 0x0024, 0x0000], [0x0020, 0x0048, 0x0000], [0x0080, 0x0000, 0x0008], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0010], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0002, 0x0000], [0x0000, 0x0000, 0x0002], [0x0080, 0x0090, 0x0000], [0x0010, 0x0010, 0x0000], [0x0040, 0x0024, 0x0000], [0x0020, 0x0048, 0x0000], [0x0080, 0x0000, 0x0004], [0x0004, 0x0000, 0x0000], [0x0000, 0x0000, 0x0008], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0001], [0x0002, 0x0000, 0x0000], [0x0000, 0x0000, 0x0002], [0x0080, 0x0090, 0x0008], [0x0010, 0x0010, 0x0000], [0x0040, 0x0022, 0x0000], [0x0020, 0x0044, 0x0000], [0x0080, 0x0000, 0x0004], [0x0004, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-            [[0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0000, 0x0000, 0x0000], [0x0001, 0x0000, 0x0000], [0x0000, 0x0000, 0x0001], [0x0000, 0x0001, 0x0000], [0x0000, 0x0000, 0x0002], [0x0080, 0x0090, 0x0008], [0x0010, 0x0012, 0x0000], [0x0042, 0x0020, 0x0000], [0x0020, 0x0044, 0x0000], [0x0080, 0x0000, 0x0004], [0x0004, 0x0000, 0x0000], [0x0000, 0x0008, 0x0000], [0x0008, 0x0000, 0x0000]],
-        ],
-    ],
-];
-
-/// The row of [`XOR_PATTERNS`] for an XOR mode, as addrlib's
-/// `GetSwizzlePatternInfo` picks it: thick 3D layouts have their own
-/// standard and display patterns; 3D `Z_X` and `R_X` use the 2D ones.
-fn xor_family(swizzle: Swizzle, thick: bool) -> Option<usize> {
-    Some(match (swizzle.0, thick) {
-        (21, false) => 0,
-        (22, false) => 1,
-        (17, false) => 2,
-        (18, false) => 3,
-        (24, _) => 4,
-        (25, false) => 5,
-        (26, false) => 6,
-        (27, _) => 7,
-        (21, true) => 8,
-        (17, true) => 9,
-        (25, true) => 10,
-        (26, true) => 11,
-        _ => return None,
-    })
+impl PartialEq for RunCache {
+    fn eq(&self, _: &RunCache) -> bool {
+        true
+    }
 }
 
-/// `ComputeOffsetFromSwizzlePattern`: each address bit is the parity of
-/// the coordinate bits its pattern entry names.
-fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
-    pattern[..bits as usize]
-        .iter()
-        .enumerate()
-        .map(|(i, &[px, py, pz])| {
-            let parity = (x & u32::from(px)) ^ (y & u32::from(py)) ^ (z & u32::from(pz));
-            u64::from(parity.count_ones() & 1) << i
-        })
-        .sum()
-}
-
-type SwizzlePattern = [Vec<u32>; 3];
-static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
+impl Eq for RunCache {}
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
 /// address bit, the element coordinate bit it takes (`x0`, `y1`, `z0`...),
@@ -628,16 +394,23 @@ fn spread(bits: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Tables depend only on the micro-tile kind, block size and element size.
-/// Texture extents, mip placement and array slices only affect the base
-/// address, so layouts with the same key can share these immutable tables.
-fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static SwizzlePattern {
-    // Indexed by MICRO kind, block size (256 B, 4 KiB, 64 KiB), then element size.
-    static PATTERNS: [[[OnceLock<SwizzlePattern>; 5]; 3]; 3] =
+/// Only tile kind, element size and block size enter the three coordinate
+/// offset tables, so layouts can share the immutable tables instead of
+/// allocating three vectors per texture.
+fn layout_pattern(
+    kind: usize,
+    element_log2: u32,
+    block_log2: u32,
+) -> std::borrow::Cow<'static, [Vec<u32>; 3]> {
+    use std::{borrow::Cow, sync::OnceLock};
+    type Tables = [Vec<u32>; 3];
+    static CACHE: [[[OnceLock<Tables>; 5]; 3]; 3] =
         [const { [const { [const { OnceLock::new() }; 5] }; 3] }; 3];
-    let block_index = ((block_log2 - 8) / 4) as usize;
-    PATTERNS[kind][block_index][element_log2 as usize]
-        .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
+    let block = ((block_log2 - 8) / 4) as usize;
+    Cow::Borrowed(
+        CACHE[kind][block][element_log2 as usize]
+            .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits))),
+    )
 }
 
 const MAX_MIPS: u32 = 16;
@@ -655,8 +428,25 @@ const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4],
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
 impl Layout {
+    /// The layout as every consumer has had it: the XOR modes have sizes
+    /// and offsets of blocks but no addressing ([`Layout::addressable`]).
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        Layout::build(desc, None)
+    }
+
+    /// The layout with addressing for the XOR modes on a GPU of `pipes`,
+    /// whose base swizzle is `pipe_bank_xor` (its bits past the
+    /// configuration's pipe and bank bits are ignored, as the GPU does).
+    pub fn for_gpu(desc: &Desc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Layout, Error> {
+        Layout::build(desc, Some((pipes, pipe_bank_xor)))
+    }
+
+    fn build(desc: &Desc, gpu: Option<(Pipes, u32)>) -> Result<Layout, Error> {
         let d = *desc;
+        // A linear layout reserves storage for a single sample per texel.
+        if d.samples > 1 && d.swizzle == Swizzle::LINEAR {
+            return Err(Error::Invalid);
+        }
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -667,11 +457,7 @@ impl Layout {
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
-            && (d.samples == 1
-                || (d.block == 1
-                    && d.dimension == Dimension::Tex2d
-                    && d.mips == 1
-                    && d.swizzle != Swizzle::LINEAR))
+            && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -681,7 +467,7 @@ impl Layout {
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
-            Ok(Layout::tiled(d, block_log2))
+            Ok(Layout::tiled(d, block_log2, gpu))
         }
     }
 
@@ -719,12 +505,14 @@ impl Layout {
             alignment: 256,
             first_tail_mip: d.mips,
             mips,
-            pattern: &EMPTY_PATTERN,
-            xor: None,
+            pattern: Default::default(),
+            flips: None,
+            xor: 0,
+            runs: RunCache::default(),
         }
     }
 
-    fn tiled(d: Desc, block_log2: u32) -> Layout {
+    fn tiled(d: Desc, block_log2: u32, gpu: Option<(Pipes, u32)>) -> Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
@@ -750,7 +538,12 @@ impl Layout {
         let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
-        let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
+        let padded = |i| {
+            (
+                padded_dim(d.width, i, d.block),
+                padded_dim(d.height, i, d.block),
+            )
+        };
         let mut mips = Vec::with_capacity(d.mips as usize);
         let mut first_tail_mip = d.mips;
         let mut slice_size = 0u64;
@@ -882,15 +675,31 @@ impl Layout {
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
         let addressable = !d.swizzle.xor() && d.samples == 1;
+        let (flips, xor) = match gpu {
+            Some((pipes, base)) if d.swizzle.xor() && d.samples == 1 => {
+                // ComputeSurfaceAddrFromCoordMacroTiled: the pipe bits and
+                // the bank bits above them (GetBankXorBits, 2 column bits
+                // between), shifted past the 256-byte pipe interleave,
+                // inside the block.
+                let p = pipes.pipes_log2;
+                let banks = block_log2.saturating_sub(8 + p + 2).min(4);
+                let mask = ((1 << p) - 1) | (((1 << banks) - 1) << (p + 2));
+                (
+                    flips(d.swizzle, thick, element_log2, pipes),
+                    ((base & mask) << 8) & ((1 << block_log2) - 1),
+                )
+            }
+            _ => (None, 0),
+        };
         let pattern = if addressable {
             let kind = if thick {
                 2
             } else {
                 usize::from(d.swizzle.display())
             };
-            shared_pattern(kind, element_log2, block_log2)
+            layout_pattern(kind, element_log2, block_log2)
         } else {
-            &EMPTY_PATTERN
+            Default::default()
         };
         Layout {
             desc: d,
@@ -901,40 +710,23 @@ impl Layout {
             size: slice_size * u64::from(slices),
             alignment: block_bytes,
             first_tail_mip,
+            runs: RunCache::new(if flips.is_some() { mips.len() } else { 0 }),
             mips,
             pattern,
-            xor: None,
+            flips,
+            xor,
         }
-    }
-
-    /// Enables addressing for an XOR mode (`_X`, `_T`) with the console's
-    /// pipe configuration. The addresses are those of a texture whose
-    /// title memory starts on a block boundary (no pipe and bank XOR from
-    /// the address). Other layouts are left as they are.
-    pub fn configure_xor(&mut self, config: PipeConfig) {
-        let d = &self.desc;
-        if !d.swizzle.xor() || d.samples != 1 {
-            return;
-        }
-        let Some(family) = xor_family(d.swizzle, self.thick) else {
-            return;
-        };
-        let console = match config {
-            PipeConfig::Pipes8Packers4 => 0,
-            PipeConfig::Pipes32Packers8 => 1,
-        };
-        let element_log2 = d.element_bytes.trailing_zeros() as usize;
-        self.xor = Some(&XOR_PATTERNS[console][family][element_log2]);
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear, the modes without pipe or bank XOR, and the XOR modes once
-    /// [`Layout::configure_xor`] has named the console; single-sampled.
+    /// linear, the modes without pipe or bank XOR, and (made by
+    /// [`Layout::for_gpu`]) every XOR mode but `4KB_R_X`; single-sampled.
     ///
-    /// shortcut: no addressing for MSAA; titles use it for render targets
-    /// and depth, which the host renders.
+    /// shortcut: no addressing for MSAA; titles render those on the host
+    /// GPU. Add the sample patterns (`*_2xaa` to `*_8xaa`) when a title
+    /// copies one through the CPU.
     pub fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor.is_some()
+        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.flips.is_some()
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -964,32 +756,41 @@ impl Layout {
                 Error::Invalid
             });
         }
-        if let Some(pattern) = self.xor {
-            return Ok(self.xor_address(pattern, m, x, y, z));
-        }
-        let (slice, z) = self.split(z);
+        let (slice, inner) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
         if self.desc.swizzle == Swizzle::LINEAR {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
-        Ok(base + self.row(m, y, z) + self.column(m, x))
+        if let Some(flips) = &self.flips {
+            let (row, xor) = self.row_xor(flips, m, y, z);
+            return Ok(base + row + (self.column_xor(flips, m, x) ^ u64::from(xor)));
+        }
+        Ok(base + self.row(m, y, inner) + self.column(m, x))
     }
 
-    /// `ComputeSurfaceAddrFromCoordMacroTiled` for an XOR mode: the block's
-    /// place, then the pattern applied to the whole coordinates (shifted
-    /// into the tail for a tail mip), whose bits above the block still
-    /// pick the pipe.
-    fn xor_address(&self, pattern: &XorPattern, m: &Mip, x: u32, y: u32, z: u32) -> u64 {
+    /// The XOR modes' part of an address that depends on the row and the
+    /// slice: whole blocks, and the bits it XORs into the block offset (y,
+    /// slice and the base swizzle). `z` is the array slice or depth slice:
+    /// thick blocks take its bits inside the block, the XOR modes its bits
+    /// above too.
+    fn row_xor(&self, flips: &Flips, m: &Mip, y: u32, z: u32) -> (u64, u32) {
         let [bw, bh, _] = self.block;
         let log2 = self.alignment.trailing_zeros();
-        let (x, y) = (x + m.tail.map_or(0, |t| t.x), y + m.tail.map_or(0, |t| t.y));
-        let (slice, _) = self.split(z);
-        let blocks = u64::from(y / bh) * u64::from(m.pitch / bw) + u64::from(x / bw);
-        u64::from(slice) * self.slice_size
-            + m.offset
-            + (blocks << log2)
-            + xor_offset(pattern, log2, x, y, z)
+        // In the tail the pattern of the shifted position gives the mip's
+        // offset inside the tail block.
+        let y = y + m.tail.map_or(0, |t| t.y);
+        let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
+        (blocks << log2, flip(&flips[1], y) ^ flip(&flips[2], z) ^ self.xor)
+    }
+
+    /// The XOR modes' part of an address that depends on the column: whole
+    /// blocks plus the bits the column flips inside the block. A row's XOR
+    /// applies to the low bits alone, so it combines with this by XOR.
+    fn column_xor(&self, flips: &Flips, m: &Mip, x: u32) -> u64 {
+        let bw = self.block[0];
+        let x = x + m.tail.map_or(0, |t| t.x);
+        (u64::from(x / bw) << self.alignment.trailing_zeros()) | u64::from(flip(&flips[0], x))
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -1010,6 +811,56 @@ impl Layout {
         let x = x + m.tail.map_or(0, |t| t.x);
         (u64::from(x / bw) << self.alignment.trailing_zeros())
             + u64::from(self.pattern[0][(x % bw) as usize])
+    }
+
+    /// What a shader needs to detile one subresource exactly as
+    /// [`Layout::detile`] does (`victory-gpu`'s card detiling,
+    /// `VICTORY_GPU_DETILE`): the numbers its address arithmetic takes; the
+    /// pattern tables it reads are [`Layout::pattern_tables`]. `None` for
+    /// what this arithmetic does not cover (the XOR modes, layouts not
+    /// addressable) and for layouts whose offsets do not fit 31 bits.
+    ///
+    /// Source: fxceless/victory-fork 3461f52faa.
+    pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
+        let m = self.mips.get(mip as usize)?;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return None;
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices
+            || !self.addressable()
+            || self.flips.is_some()
+            || self.size > u64::from(u32::MAX >> 1)
+        {
+            return None;
+        }
+        Some(DetileParams {
+            linear: self.desc.swizzle == Swizzle::LINEAR,
+            element_bytes: self.desc.element_bytes,
+            width: m.width,
+            height: m.height,
+            depth: m.depth,
+            first,
+            slab: if self.thick { self.block[2] } else { 1 },
+            slice_size: self.slice_size as u32,
+            mip_offset: m.offset as u32,
+            pitch: m.pitch,
+            block_w: self.block[0],
+            block_h: self.block[1],
+            block_log2: self.alignment.trailing_zeros(),
+            tail_x: m.tail.map_or(0, |t| t.x),
+            tail_y: m.tail.map_or(0, |t| t.y),
+        })
+    }
+
+    /// The byte offsets inside a block of each element coordinate along x,
+    /// y and z (block width, height and depth entries; empty for linear).
+    pub fn pattern_tables(&self) -> [&[u32]; 3] {
+        [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -1037,11 +888,60 @@ impl Layout {
             .iter()
             .map(|m| match m.tail {
                 Some(_) => self.alignment,
-                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+                None => {
+                    m.offset
+                        + u64::from(m.pitch)
+                            * u64::from(m.rows)
+                            * u64::from(self.desc.element_bytes)
+                }
             })
             .max()
             .unwrap_or(self.size)
             .min(self.size)
+    }
+
+    /// Byte ranges (offset, bytes) of the texture to read for a cheap look
+    /// at whether its memory changed: one at the start of each mip of each
+    /// slice (those in the tail at their places in its block), the first
+    /// `window` bytes of the mip, or all of it if it is smaller. A texture
+    /// streams in whole mips, so a mip that arrives late changes bytes under
+    /// its range. At most `most` ranges: with more mips than that over all
+    /// slices, they are taken at evenly spread places in memory order. In
+    /// order, inside `size`, with ranges that touch or overlap joined.
+    /// (fxceless/victory-fork #559, NickJBc; as darkworldhm carries it.)
+    pub fn sample_ranges(&self, window: u64, most: usize) -> Vec<(u64, u64)> {
+        if self.slice_size == 0 || self.slices == 0 || window == 0 || most == 0 {
+            return Vec::new();
+        }
+        let mut starts: Vec<u64> = self
+            .mips
+            .iter()
+            .map(|m| m.tail.map_or(m.offset, |t| u64::from(t.offset)))
+            .chain([0])
+            .filter(|&at| at < self.slice_size)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let per = starts.len();
+        let total = per * self.slices as usize;
+        let picked = total.min(most);
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(picked);
+        for i in 0..picked {
+            let g = if total > most { i * total / most } else { i };
+            let (slice, r) = (g / per, g % per);
+            let base = slice as u64 * self.slice_size;
+            let (from, to) = (starts[r], starts.get(r + 1).copied().unwrap_or(self.slice_size));
+            let at = base + from;
+            let len = window.min(to - from).min(self.size.saturating_sub(at));
+            if len == 0 {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if at <= last.0 + last.1 => last.1 = last.1.max(at + len - last.0),
+                _ => out.push((at, len)),
+            }
+        }
+        out
     }
 
     /// Copies one subresource out of tiled memory (the whole texture,
@@ -1075,6 +975,9 @@ impl Layout {
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
+    ///
+    /// Every buffer, pitch and overflow check runs before the first copy,
+    /// so a refused copy leaves the destination exactly as it was.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
         &self,
@@ -1107,12 +1010,10 @@ impl Layout {
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
-
         // Multiple depth slices must not overwrite each other.
         if depth > 1 && depth_pitch < slice_bytes {
             return Err(Error::TooSmall);
         }
-
         let need = (depth as usize - 1)
             .checked_mul(depth_pitch)
             .and_then(|offset| offset.checked_add(slice_bytes))
@@ -1122,117 +1023,389 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
-        if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
+        if (tiled_len as u64) < self.bytes_from(mip) || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        if let Some(pattern) = self.xor {
-            self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch);
-            return Ok(());
-        }
-        let linear = self.desc.swizzle == Swizzle::LINEAR;
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
+        if let Some(flips) = &self.flips {
+            // The row and slice add whole blocks to every column and XOR the
+            // same bits into each block offset, so the same runs repeat on
+            // every row, including mip tails: no run reaches the lowest bit a
+            // row may flip, since that bit is the row's own, which no column
+            // sets (XTP checks that for every pattern; see the test here).
+            let found;
+            let runs: &Runs = match self.runs.0.get(mip as usize) {
+                Some(cell) if run_cache() => {
+                    cell.get_or_init(|| self.flip_runs(flips, m, n))
+                }
+                _ => {
+                    found = self.flip_runs(flips, m, n);
+                    &found
+                }
+            };
+            let width = if FIXED_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+                fixed_width(&runs)
+            } else {
+                None
+            };
+            match width {
+                Some(16) => {
+                    return self.walk_flip_runs::<16, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
+                    );
+                }
+                Some(32) => {
+                    return self.walk_flip_runs::<32, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
+                    );
+                }
+                Some(64) => {
+                    return self.walk_flip_runs::<64, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
+                    );
+                }
+                _ => {}
+            }
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let (row, xor) = self.row_xor(flips, m, y, first + z);
+                    for &(tiled, linear, len) in runs {
+                        let at = base + row + (tiled ^ u64::from(xor));
+                        copy_run::<DETILE>(src, dst, at as usize, linear_row + linear, len);
+                    }
                 }
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+            return Ok(());
         }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
-        for z in 0..depth {
-            let (s, inner) = self.split(first + z);
+        // All checks are done; the copies below only touch the buffers the
+        // checks sized, so an error above leaves `dst` untouched.
+        if self.desc.swizzle == Swizzle::LINEAR {
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
+                }
+            }
+            return Ok(());
+        }
+
+        // The swizzle's column table holds equal contiguous runs of `k`
+        // elements starting at multiples of `k`, so a row's tiled side is
+        // the same runs over and over, shifted by whole blocks (a mip tail
+        // shifts the grid). Detect the run width once from `pattern[0]`,
+        // precompute every run's column offset, and copy each row as
+        // fixed-size chunks of that width.
+        let Some(plan) = RowRuns::new(self, m, n) else {
+            self.walk_scanned::<DETILE>(src, dst, m, first, row_pitch, depth_pitch, n, bytes);
+            return Ok(());
+        };
+        let row_off: Vec<_> = (0..m.height).map(|y| self.row(m, y, 0)).collect();
+        match plan.w {
+            4 => self.walk_rows::<4, DETILE>(
+                src,
+                dst,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                &plan,
+                &row_off,
+            ),
+            8 => self.walk_rows::<8, DETILE>(
+                src,
+                dst,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                &plan,
+                &row_off,
+            ),
+            16 => self.walk_rows::<16, DETILE>(
+                src,
+                dst,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                &plan,
+                &row_off,
+            ),
+            _ => self.walk_rows::<32, DETILE>(
+                src,
+                dst,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                &plan,
+                &row_off,
+            ),
+        }
+        Ok(())
+    }
+
+    /// [`Layout::walk`] with the kept runs on or off for this call alone.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_with_cache<const DETILE: bool>(
+        &self,
+        cache: bool,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) {
+        RUN_CACHE_TEST.set(Some(cache));
+        let r = self.walk::<DETILE>(src, dst, mip, slice, row_pitch, depth_pitch);
+        RUN_CACHE_TEST.set(None);
+        r.unwrap();
+    }
+
+    /// The runs of mip `m`'s rows of a swizzle with flips, `n` bytes an
+    /// element: the row and slice add whole blocks to every column and XOR the
+    /// same bits into each block offset, so the same runs repeat on every row.
+    fn flip_runs(&self, flips: &Flips, m: &Mip, n: usize) -> Runs {
+        let bytes = m.width as usize * n;
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column_xor(flips, m, 0);
+        for x in 1..m.width {
+            let offset = self.column_xor(flips, m, x);
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) as u64 {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        runs
+    }
+
+    /// The rows of a swizzle with flips ([`Layout::walk`]) when every run is
+    /// `W` bytes ([`fixed_width`]): each run is one copy of a known size, not
+    /// a call to copy a run of any length. The same bytes as the walk's own
+    /// loop.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_flip_runs<const W: usize, const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        flips: &Flips,
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        runs: &[(u64, usize, usize)],
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        FIXED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for z in 0..m.depth {
+            let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                let (row, xor) = self.row_xor(flips, m, y, first + z);
+                let (row, xor) = (base + row, u64::from(xor));
+                for &(tiled, linear, _) in runs {
+                    let at = (row + (tiled ^ xor)) as usize;
+                    let to = linear_row + linear;
+                    let (from, to) = if DETILE { (at, to) } else { (to, at) };
+                    let run: &[u8; W] = src[from..from + W].try_into().expect("W bytes");
+                    let out: &mut [u8; W] = (&mut dst[to..to + W]).try_into().expect("W bytes");
+                    *out = *run;
                 }
             }
         }
         Ok(())
     }
-    /// [`Layout::walk`] for an XOR mode: runs of elements whose x bits land
-    /// on consecutive address bits, the rest one element at a time.
+
+    /// Copies every row of the subresource with the monomorphized run width
+    /// `W`. Narrow runs (4 and 8 bytes) pair two adjacent rows per iteration.
     #[allow(clippy::too_many_arguments)]
-    fn walk_xor<const DETILE: bool>(
+    fn walk_rows<const W: usize, const DETILE: bool>(
         &self,
-        pattern: &XorPattern,
         src: &[u8],
         dst: &mut [u8],
         m: &Mip,
         first: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        plan: &RowRuns,
+        row_off: &[u64],
     ) {
-        let n = self.desc.element_bytes as usize;
-        let element_log2 = n.trailing_zeros();
-        let bits = self.alignment.trailing_zeros() as usize;
-        // x bit i is plain when it alone gives address bit element_log2 + i
-        // and appears in no other address bit.
-        let plain = |i: u32| {
-            let at = (element_log2 + i) as usize;
-            at < bits
-                && pattern[..bits].iter().enumerate().all(|(b, &[px, py, pz])| {
-                    let mine = (px >> i) & 1 != 0;
-                    if b == at {
-                        mine && px == 1 << i && py == 0 && pz == 0
-                    } else {
-                        !mine
-                    }
-                })
-        };
-        let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
-        let tail_x = m.tail.map_or(0, |t| t.x);
+        let body = &plan.cols;
+        // Narrow runs pair two adjacent rows per iteration, but only when
+        // detiling: there the linear side is contiguous, so one split
+        // separates the two rows for the whole loop. Tiling writes the
+        // strided side, where the two rows' runs interleave, so it copies
+        // one row per iteration.
+        let pair = DETILE && W <= 8 && m.height >= 2;
         for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            // The depth bits are disjoint from the precomputed row bits.
+            let base = u64::from(s) * self.slice_size
+                + m.offset
+                + u64::from(self.pattern[2][inner as usize]);
+            let z_lin = z as usize * depth_pitch;
+            let height = m.height as usize;
+            let mut y = 0;
+            if pair {
+                while y + 1 < height {
+                    let ta = (base + row_off[y]) as usize;
+                    let tb = (base + row_off[y + 1]) as usize;
+                    let la = z_lin + y * row_pitch;
+                    let lb = z_lin + (y + 1) * row_pitch;
+                    copy_row_tail::<DETILE>(src, dst, ta, la, plan);
+                    copy_row_tail::<DETILE>(src, dst, tb, lb, plan);
+                    copy_body_pair::<W>(src, dst, ta, la, tb, lb, body);
+                    y += 2;
+                }
+            }
+            while y < height {
+                let tiled_row = (base + row_off[y]) as usize;
+                let linear_row = z_lin + y * row_pitch;
+                copy_row_tail::<DETILE>(src, dst, tiled_row, linear_row, plan);
+                copy_body::<W, DETILE>(src, dst, tiled_row, linear_row, body);
+                y += 1;
+            }
+        }
+    }
+
+    /// Fallback for rows without supported, aligned runs: scan the
+    /// columns once for contiguous runs and copy them one by one.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_scanned<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        n: usize,
+        bytes: usize,
+    ) {
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(m, 0) as usize;
+        for x in 1..m.width {
+            let offset = self.column(m, x) as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..m.height {
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let mut x = 0;
-                while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
-                        run
-                    } else {
-                        1
-                    };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
-                    let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
-                    x += len;
+                for &(tiled, linear, len) in &runs {
+                    copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
                 }
             }
         }
     }
+}
+
+/// One tiled row's contiguous runs, detected once per copy from the
+/// swizzle pattern's column table: equal runs of `k` elements starting at
+/// multiples of `k`, so the row's tiled side repeats the same runs shifted
+/// by whole blocks (a mip tail shifts the grid). `cols` holds the tiled
+/// byte offsets of the full-width runs, which are contiguous on the linear side.
+struct RowRuns {
+    w: usize,
+    cols: Vec<usize>,
+    /// A short last run: (tiled offset, linear offset, bytes).
+    tail: Option<(usize, usize, usize)>,
+}
+
+impl RowRuns {
+    /// Detects the uniform runs of mip `m`'s rows for copy widths 4, 8, 16 or 32.
+    fn new(layout: &Layout, m: &Mip, n: usize) -> Option<RowRuns> {
+        let pat = &layout.pattern[0];
+        let bw = layout.block[0] as usize;
+        let mut k = 1usize;
+        while k < pat.len() && pat[k] == pat[k - 1] + n as u32 {
+            k += 1;
+        }
+        let uniform = k.is_power_of_two()
+            && pat.len() == bw
+            && bw.is_multiple_of(k)
+            && (1..pat.len()).all(|i| (pat[i] == pat[i - 1] + n as u32) == !i.is_multiple_of(k));
+        let w = k * n;
+        // GFX10 tail shifts use whole micro tiles, which start on run boundaries.
+        let shift = m.tail.map_or(0, |t| t.x as usize);
+        if !uniform || !matches!(w, 4 | 8 | 16 | 32) || !shift.is_multiple_of(k) {
+            return None;
+        }
+        let width = m.width as usize;
+        let tail_start = width - width % k;
+        let column = |x| layout.column(m, x as u32) as usize;
+        let cols = (0..tail_start).step_by(k).map(column).collect();
+        let tail = (tail_start < width)
+            .then(|| (column(tail_start), tail_start * n, (width - tail_start) * n));
+        Some(RowRuns { w, cols, tail })
+    }
+}
+
+/// `VICTORY_DETILE_FIXED_RUNS` (set by the GPU crate, [`set_fixed_runs`]):
+/// rows of swizzles with flips whose runs are all 16, 32 or 64 bytes copy
+/// each as one fixed-size copy ([`Layout::walk_flip_runs`]).
+static FIXED_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static FIXED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Turns [`FIXED_RUNS`] on or off; the bytes copied are the same either way.
+pub fn set_fixed_runs(on: bool) {
+    FIXED_RUNS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_DETILE_RUN_CACHE` (set by the GPU crate, [`set_run_cache`]): a
+/// layout keeps the runs it finds for each mip of a swizzle with flips
+/// ([`RunCache`]) instead of finding them again for every slice and upload.
+/// From the idea of TaynanGT/Vice-Tay `5636d87` (its proof of micro-tile
+/// offsets kept per swizzle pattern), for this detiler's runs.
+static RUN_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`RUN_CACHE`] for its own thread.
+    static RUN_CACHE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn run_cache() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RUN_CACHE_TEST.get() {
+        return on;
+    }
+    RUN_CACHE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns [`RUN_CACHE`] on or off; the bytes copied are the same either way.
+pub fn set_run_cache(on: bool) {
+    RUN_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The length of every run of a row when they are all one of the widths
+/// [`Layout::walk_flip_runs`] is made for.
+fn fixed_width(runs: &[(u64, usize, usize)]) -> Option<usize> {
+    let w = runs.first()?.2;
+    (matches!(w, 16 | 32 | 64) && runs.iter().all(|r| r.2 == w)).then_some(w)
 }
 
 fn copy_run<const DETILE: bool>(
@@ -1250,32 +1423,68 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+/// Copies the last run if the row ends partway through it.
+fn copy_row_tail<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
-    runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
+    plan: &RowRuns,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+    if let Some((off, lin, len)) = plan.tail {
+        copy_run::<DETILE>(src, dst, tiled_row + off, linear_row + lin, len);
+    }
+}
+
+/// Copies one row's uniform runs: `W` bytes each, contiguous on the linear
+/// side, at the precomputed column offsets on the tiled side.
+fn copy_body<const W: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    tiled_row: usize,
+    lin_base: usize,
+    cols: &[usize],
+) {
+    if DETILE {
+        let linear = &mut dst[lin_base..][..cols.len() * W];
+        let (chunks, _) = linear.as_chunks_mut::<W>();
+        let tiled = &src[tiled_row..];
+        for (out, &off) in chunks.iter_mut().zip(cols) {
+            out.copy_from_slice(&tiled[off..][..W]);
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        let linear = &src[lin_base..][..cols.len() * W];
+        let (chunks, _) = linear.as_chunks::<W>();
+        let tiled = &mut dst[tiled_row..];
+        for (input, &off) in chunks.iter().zip(cols) {
+            tiled[off..][..W].copy_from_slice(input);
         }
+    }
+}
+
+/// Copies the uniform runs of two adjacent rows in one loop while
+/// detiling: with narrow runs the per-copy loop overhead matters, and the
+/// two rows' linear bodies are a whole row apart, so one split separates
+/// them and the loop hands the core two independent read streams.
+#[allow(clippy::too_many_arguments)]
+fn copy_body_pair<const W: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    ta: usize,
+    la: usize,
+    tb: usize,
+    lb: usize,
+    cols: &[usize],
+) {
+    let len = cols.len() * W;
+    let (da, db) = dst.split_at_mut(lb);
+    let (ca, _) = da[la..][..len].as_chunks_mut::<W>();
+    let (cb, _) = db[..len].as_chunks_mut::<W>();
+    let sa = &src[ta..];
+    let sb = &src[tb..];
+    for ((oa, ob), &off) in ca.iter_mut().zip(cb.iter_mut()).zip(cols) {
+        oa.copy_from_slice(&sa[off..][..W]);
+        ob.copy_from_slice(&sb[off..][..W]);
     }
 }
 
@@ -1289,30 +1498,8 @@ pub struct Format {
     pub stencil: bool,
 }
 
-/// Whether the console's own formats 189 (signed 10-bit colour, 4 bytes a
-/// texel), 190 (two 4-bit channels, 1 byte) and 191 (24/8 colour, 4 bytes)
-/// have layouts here, as the rest of their size do
-/// (`VICTORY_FORMATS_189_191=1`). Off by default: they have none, as
-/// before, and a texture of one gets the size of every level packed
-/// (`victory-gpu`'s `footprint`), nothing tiled. The host GPU's sizes for
-/// them (`victory-gpu`'s `element`) already say the same bytes a texel.
-fn console_formats() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_CONSOLE_FORMATS.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FORMATS_189_191").is_some_and(|v| v == "1"))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's choice for [`console_formats`], for its thread only.
-    static TEST_CONSOLE_FORMATS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
 /// By DXGI format number. `None` for 96-bit, 1-bit, packed 4:2:2 and video
-/// formats, and for the console's 189 to 191 unless [`console_formats`].
+/// formats.
 ///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
@@ -1327,8 +1514,6 @@ pub fn format(dxgi: u32) -> Option<Format> {
         60..=65 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
-        189 | 191 if console_formats() => (4, 1, false),
-        190 if console_formats() => (1, 1, false),
         _ => return None,
     };
     Some(Format {
@@ -1381,6 +1566,16 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
+        Texture::build(desc, |d| Layout::new(d))
+    }
+
+    /// The texture with addressing for the XOR modes ([`Layout::for_gpu`]);
+    /// every plane takes base swizzle `pipe_bank_xor`.
+    pub fn for_gpu(desc: &TextureDesc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Texture, Error> {
+        Texture::build(desc, |d| Layout::for_gpu(d, pipes, pipe_bank_xor))
+    }
+
+    fn build(desc: &TextureDesc, layout: impl Fn(&Desc) -> Result<Layout, Error>) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
             desc.depth_or_array
@@ -1388,7 +1583,14 @@ impl Texture {
             1
         };
         let mips = match desc.mips {
-            0 => 32 - desc.width.max(desc.height).max(depth3d).max(1).leading_zeros(),
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
             n => n,
         };
         let plane = |bytes| Desc {
@@ -1405,10 +1607,10 @@ impl Texture {
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: layout(&plane(f.bytes))?,
         }];
         if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+            let layout = layout(&plane(1))?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,
@@ -1427,98 +1629,108 @@ impl Texture {
     }
 }
 
+/// One subresource's detiling as a shader does it ([`Layout::detile_params`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetileParams {
+    pub linear: bool,
+    pub element_bytes: u32,
+    /// The subresource in elements.
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// The array slice (0 for 3D).
+    pub first: u32,
+    /// Depth slices a slice of the layout holds (thick 3D: the block's
+    /// depth; else 1).
+    pub slab: u32,
+    pub slice_size: u32,
+    pub mip_offset: u32,
+    /// The mip's padded width in elements.
+    pub pitch: u32,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub block_log2: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+}
+
+impl DetileParams {
+    /// The tiled byte offset of element (`x`, `y`, `z`) of the subresource,
+    /// by the arithmetic the shader does, with the tables of
+    /// [`Layout::pattern_tables`].
+    pub fn address(&self, tables: [&[u32]; 3], x: u32, y: u32, z: u32) -> u64 {
+        let z = self.first + z;
+        let (slice, inner) = (z / self.slab, z % self.slab);
+        let base = u64::from(slice) * u64::from(self.slice_size) + u64::from(self.mip_offset);
+        let n = u64::from(self.element_bytes);
+        if self.linear {
+            return base + (u64::from(y) * u64::from(self.pitch) + u64::from(x)) * n;
+        }
+        let (x, y) = (x + self.tail_x, y + self.tail_y);
+        let row = (u64::from(y / self.block_h) * u64::from(self.pitch / self.block_w))
+            << self.block_log2;
+        let column = u64::from(x / self.block_w) << self.block_log2;
+        base + row
+            + column
+            + u64::from(tables[1][(y % self.block_h) as usize] | tables[2][inner as usize])
+            + u64::from(tables[0][(x % self.block_w) as usize])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every XOR mode, on both consoles: elements tiled by `tile` sit where
-    /// `offset` says, and `detile` gives the rows back, for arrays, thick
-    /// and thin 3D textures, mip tails, and 2- to 16-byte elements.
+    /// The shader's arithmetic ([`DetileParams::address`]) lands every
+    /// element where [`Layout::offset`] does, in every mode it covers, mip
+    /// tails, arrays and thick 3D included; the XOR modes are refused.
+    /// (fxceless/victory-fork 3461f52faa's test.)
     #[test]
-    fn xor_modes_tile_where_offset_points() {
-        let cases = [
-            (Dimension::Tex2d, 300u32, 200u32, 3u32, 0u32, 4u32, Swizzle::SW_64KB_R_X),
-            (Dimension::Tex2d, 70, 50, 2, 0, 16, Swizzle::SW_4KB_D_X),
-            (Dimension::Tex2d, 129, 65, 1, 0, 2, Swizzle::SW_64KB_Z_X),
-            (Dimension::Tex2d, 40, 300, 5, 3, 8, Swizzle::SW_64KB_S_X),
-            (Dimension::Tex2d, 96, 96, 1, 0, 1, Swizzle::SW_64KB_D_X),
-            (Dimension::Tex2d, 64, 64, 2, 0, 4, Swizzle::SW_64KB_S_T),
-            (Dimension::Tex2d, 64, 64, 1, 0, 4, Swizzle::SW_64KB_D_T),
-            (Dimension::Tex2d, 33, 17, 4, 0, 4, Swizzle::SW_4KB_S_X),
-            (Dimension::Tex3d, 64, 32, 16, 0, 8, Swizzle::SW_64KB_S_X),
-            (Dimension::Tex3d, 20, 20, 20, 0, 4, Swizzle::SW_4KB_S_X),
-            (Dimension::Tex3d, 32, 32, 8, 0, 4, Swizzle::SW_64KB_D_X),
-            (Dimension::Tex3d, 50, 30, 6, 1, 4, Swizzle::SW_64KB_R_X),
+    fn detile_params_address_every_element_as_offset_does() {
+        let mut cases = vec![
+            Desc { block: 4, ..desc(4096, 4096, 13, 16, Swizzle::SW_64KB_S) },
+            Desc { block: 4, ..desc(1000, 600, 10, 8, Swizzle::SW_64KB_D) },
+            Desc { block: 4, ..desc(256, 256, 9, 16, Swizzle::SW_4KB_S) },
+            desc(300, 200, 9, 4, Swizzle::SW_4KB_D),
+            desc(129, 65, 8, 1, Swizzle::SW_64KB_S),
+            desc(77, 33, 7, 2, Swizzle::SW_256B_S),
+            desc(64, 64, 7, 8, Swizzle::SW_256B_D),
+            desc(30, 20, 5, 4, Swizzle::LINEAR),
+            Desc { depth: 6, ..desc(128, 128, 8, 4, Swizzle::SW_4KB_S) },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 16,
+                ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S)
+            },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 40,
+                ..desc(33, 20, 6, 2, Swizzle::SW_64KB_S)
+            },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 5,
+                ..desc(20, 12, 3, 4, Swizzle::LINEAR)
+            },
         ];
-        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
-            for (dimension, width, height, depth, mips, bytes, swizzle) in cases {
-                let mips = match mips {
-                    0 => {
-                        let deep = if dimension == Dimension::Tex3d { depth } else { 1 };
-                        32 - width.max(height).max(deep).leading_zeros()
-                    }
-                    n => n,
-                };
-                let desc = Desc {
-                    dimension,
-                    width,
-                    height,
-                    depth,
-                    mips,
-                    element_bytes: bytes,
-                    block: 1,
-                    samples: 1,
-                    swizzle,
-                };
-                let mut layout = Layout::new(&desc).unwrap();
-                assert!(!layout.addressable());
-                layout.configure_xor(config);
-                assert!(layout.addressable(), "{desc:?}");
-                let n = bytes as usize;
-                let mut tiled = vec![0u8; layout.size as usize];
-                let slices = if dimension == Dimension::Tex3d { 1 } else { depth };
-                let value = |mip: u32, x: u32, y: u32, z: u32| {
-                    let i = u64::from(mip) << 48
-                        | u64::from(z) << 32
-                        | u64::from(y) << 16
-                        | u64::from(x);
-                    let mut v = [0u8; 16];
-                    v[..8].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
-                    v[8..].copy_from_slice(&(!i).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).to_le_bytes());
-                    v
-                };
-                for mip in 0..mips {
-                    let m = layout.mips[mip as usize];
-                    let (row, rows) = (m.width as usize * n, m.height as usize);
-                    for slice in 0..slices {
-                        let mut linear = vec![0u8; row * rows * m.depth as usize];
-                        for z in 0..m.depth {
-                            for y in 0..m.height {
-                                for x in 0..m.width {
-                                    let at =
-                                        (z as usize * rows + y as usize) * row + x as usize * n;
-                                    let v = value(mip, x, y, slice + z);
-                                    linear[at..at + n].copy_from_slice(&v[..n]);
-                                }
-                            }
-                        }
-                        layout.tile(&mut tiled, mip, slice, &linear, row, row * rows).unwrap();
-                        let mut back = vec![0u8; linear.len()];
-                        layout.detile(&tiled, mip, slice, &mut back, row, row * rows).unwrap();
-                        assert_eq!(back, linear, "{desc:?} mip {mip} slice {slice}");
-                    }
-                }
-                for mip in 0..mips {
-                    let m = &layout.mips[mip as usize];
-                    let zs = if dimension == Dimension::Tex3d { m.depth } else { depth };
-                    for z in 0..zs {
-                        for y in 0..m.height {
-                            for x in 0..m.width {
-                                let at = layout.offset(mip, x, y, z).unwrap() as usize;
+        for e in 0..5 {
+            cases.push(desc(97, 61, 7, 1 << e, Swizzle::SW_64KB_S));
+        }
+        for d in cases {
+            let l = Layout::new(&d).unwrap();
+            let tables = l.pattern_tables();
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            for slice in 0..slices {
+                for mip in 0..l.mips.len() as u32 {
+                    let p = l.detile_params(mip, slice).unwrap();
+                    let step = (p.width / 64).max(1);
+                    for z in 0..p.depth {
+                        for y in (0..p.height).step_by(step as usize) {
+                            for x in 0..p.width {
                                 assert_eq!(
-                                    tiled[at..at + n],
-                                    value(mip, x, y, z)[..n],
-                                    "{config:?} {desc:?} mip {mip} ({x}, {y}, {z})"
+                                    p.address(tables, x, y, z),
+                                    l.offset(mip, x, y, slice + z).unwrap(),
+                                    "{d:?} mip {mip} slice {slice} ({x},{y},{z})"
                                 );
                             }
                         }
@@ -1526,44 +1738,17 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn render_xor_water_matches_both_consoles_with_padded_rows() {
-        // Golden FNV-1a digests of every tiled byte from XCL 85e3826's
-        // independent GFX10 tiler. Each texel stores its own linear index.
-        let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
-            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X };
-        let pitch = 1040;
-        let mut linear = vec![0xfe; 255 * pitch + 1024];
-        for y in 0..256usize {
-            for x in 0..256usize {
-                let at = y * pitch + 4 * x;
-                linear[at..at + 4].copy_from_slice(&((y * 256 + x) as u32).to_le_bytes());
-            }
-        }
-        for (cfg, expected) in [(PipeConfig::Pipes8Packers4, 0xc0e94c4e1b16af25),
-            (PipeConfig::Pipes32Packers8, 0x49527ce701b6e325)] {
-            let mut layout = Layout::new(&desc).unwrap();
-            assert!(!layout.addressable());
-            layout.configure_xor(cfg);
-            let mut tiled = vec![0xbc; layout.size as usize];
-            layout.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
-            let digest = tiled.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-            });
-            assert_eq!(digest, expected);
-            for y in 0..256u32 {
-                for x in 0..256u32 {
-                    let at = layout.offset(0, x, y, 0).unwrap() as usize;
-                    assert_eq!(&tiled[at..at + 4], &(y * 256 + x).to_le_bytes());
-                }
-            }
-            let mut round_trip = vec![0xfe; linear.len()];
-            layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
-            assert_eq!(round_trip, linear);
-        }
+        // Where this arithmetic does not reach: the XOR modes, either way
+        // the layout was made, and past the mips or slices.
+        let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+        assert_eq!(xor.detile_params(0, 0), None);
+        let xor = Layout::for_gpu(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X), Pipes::SERIES_X, 0)
+            .unwrap();
+        assert!(xor.addressable());
+        assert_eq!(xor.detile_params(0, 0), None);
+        let l = Layout::new(&desc(64, 64, 3, 4, Swizzle::SW_4KB_S)).unwrap();
+        assert_eq!(l.detile_params(3, 0), None);
+        assert_eq!(l.detile_params(0, 1), None);
     }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
@@ -1577,203 +1762,6 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
-        }
-    }
-
-    /// The console's 189 to 191 have layouts with `VICTORY_FORMATS_189_191=1`
-    /// and none without it, as before (tn1's 0dd34bdbe).
-    #[test]
-    fn console_formats_have_layouts_only_when_asked() {
-        for (on, want) in [(true, true), (false, false)] {
-            TEST_CONSOLE_FORMATS.set(Some(on));
-            for (dxgi, bytes) in [(189, 4), (190, 1), (191, 4)] {
-                let found = format(dxgi);
-                assert_eq!(found.is_some(), want, "format {dxgi}, switch {on}");
-                if want {
-                    assert_eq!(found, Some(Format { bytes, block: 1, stencil: false }));
-                    let layout = Texture::new(&TextureDesc {
-                        dimension: Dimension::Tex2d,
-                        width: 64,
-                        height: 64,
-                        depth_or_array: 1,
-                        mips: 1,
-                        format: dxgi,
-                        samples: 1,
-                        swizzle: Swizzle::SW_4KB_S,
-                    });
-                    assert!(layout.is_ok(), "format {dxgi}: {layout:?}");
-                }
-            }
-            TEST_CONSOLE_FORMATS.set(None);
-        }
-        // Their neighbours stay as they were.
-        assert_eq!(format(188), None);
-        assert_eq!(format(192), None);
-    }
-
-    const RGBA8_TEXTURE: TextureDesc = TextureDesc {
-        dimension: Dimension::Tex2d,
-        width: 4,
-        height: 4,
-        depth_or_array: 1,
-        mips: 1,
-        format: 28, // R8G8B8A8_UNORM
-        samples: 1,
-        swizzle: Swizzle::SW_4KB_S,
-    };
-
-    #[test]
-    fn bc_formats_accept_single_sample_layouts() {
-        for format in (70..=84).chain(94..=99) {
-            let desc = TextureDesc {
-                format,
-                ..RGBA8_TEXTURE
-            };
-            assert!(Texture::new(&desc).is_ok(), "DXGI format {format}");
-        }
-    }
-
-    #[test]
-    fn bc_formats_reject_multisampled_layouts() {
-        // DXGI BC1 through BC5, then BC6H and BC7.
-        for format in (70..=84).chain(94..=99) {
-            for samples in [2, 4, 8] {
-                let desc = TextureDesc {
-                    format,
-                    samples,
-                    swizzle: Swizzle::SW_64KB_R_X,
-                    ..RGBA8_TEXTURE
-                };
-                assert_eq!(
-                    Texture::new(&desc),
-                    Err(Error::Invalid),
-                    "DXGI format {format} with {samples} samples"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn uncompressed_formats_keep_multisample_layout_rules() {
-        let color = TextureDesc {
-            samples: 4,
-            swizzle: Swizzle::SW_64KB_R_X,
-            ..RGBA8_TEXTURE
-        };
-        assert!(Texture::new(&color).is_ok());
-
-        let packed = TextureDesc {
-            format: 24, // R10G10B10A2_UNORM
-            ..color
-        };
-        assert!(Texture::new(&packed).is_ok());
-
-        let depth = TextureDesc {
-            format: 40, // D32_FLOAT
-            swizzle: Swizzle::SW_64KB_Z_X,
-            ..color
-        };
-        assert!(Texture::new(&depth).is_ok());
-
-        let linear = TextureDesc {
-            swizzle: Swizzle::LINEAR,
-            ..color
-        };
-        assert_eq!(Texture::new(&linear), Err(Error::Invalid));
-    }
-
-    #[test]
-    fn layout_fields_follow_the_library() {
-        use LayoutKind::*;
-        let field = |raw| LayoutField::parse_with(raw, true);
-        let kind = |raw| field(raw).map(|f| f.kind);
-        assert_eq!(kind(0), Some(Pick));
-        assert_eq!(kind(1), Some(RowMajor));
-        assert_eq!(kind(2), Some(Reserved));
-        assert_eq!(kind(3), Some(ReservedStandard));
-        // Every swizzle mode of the library, 0 to 0x1f.
-        for mode in 0..0x20 {
-            assert_eq!(kind(0x100 | mode), Some(Mode(Swizzle(mode))), "{mode}");
-        }
-        // Past the mode mask 0x11f, and unknown low values, are rejected.
-        for raw in [0x4, 0x7, 0x20, 0x120, 0x13f, 0x1ff, 0x200, 0x10000, 0x1_0100] {
-            assert_eq!(field(raw), None, "{raw:#x}");
-        }
-        // A bank rotation index rides in bits 12 to 15 of a mode's field.
-        let rotated = field(0x3_0000 >> 4 | 0x100 | 0x1b).unwrap();
-        assert_eq!((rotated.kind, rotated.bank_rotation), (Mode(Swizzle(0x1b)), 3));
-        assert_eq!(field(0xf119).unwrap().bank_rotation, 15);
-        // Not beside the other layouts.
-        for raw in [0x1000, 0x1001, 0x2002, 0x3003] {
-            assert_eq!(field(raw), None, "{raw:#x}");
-        }
-        // The older reading.
-        let old = |raw| LayoutField::parse_with(raw, false).map(|f| f.kind);
-        assert_eq!((old(2), old(3), old(0x1119), old(0x120)), (None, None, None, Some(Mode(Swizzle(0x20)))));
-        assert_eq!(old(0x105), Some(Mode(Swizzle(5))));
-    }
-
-    #[test]
-    fn layouts_resolve_to_modes() {
-        let f = |raw| LayoutField::parse_with(raw, true).unwrap();
-        let (t2, t1) = (Dimension::Tex2d, Dimension::Tex1d);
-        assert_eq!(f(0).resolve(t2, false, false), Some(Swizzle::SW_4KB_S));
-        assert_eq!(f(0).resolve(t2, false, true), Some(Swizzle::SW_64KB_R_X));
-        assert_eq!(f(0).resolve(t2, true, true), Some(Swizzle::SW_64KB_Z_X));
-        assert_eq!(f(0).resolve(t1, true, true), Some(Swizzle::LINEAR));
-        assert_eq!(f(1).resolve(t2, true, false), Some(Swizzle::LINEAR));
-        assert_eq!(f(0x10a).resolve(t1, false, false), Some(Swizzle(10)));
-        for raw in [2, 3] {
-            assert_eq!(f(raw).resolve(t2, false, false), Some(Swizzle::SW_64KB_S_T));
-            assert_eq!(f(raw).resolve(Dimension::Tex3d, false, false), Some(Swizzle::SW_64KB_S_T));
-            assert_eq!(f(raw).resolve(t1, false, false), None);
-            assert!(f(raw).reserved());
-        }
-        // A suggestion ignores a mode already in the field.
-        assert_eq!(f(0x10a).suggest(t2, false, false), Some(Swizzle::SW_4KB_S));
-        assert_eq!(f(0x10a).suggest(t1, false, false), Some(Swizzle::LINEAR));
-        assert!(!f(0x10a).reserved());
-    }
-
-    /// The reserved layouts give the 64 KiB `_T` sizes: whole blocks, 64 KiB
-    /// alignment, a tail for the small mips; they cannot be copied (XOR).
-    #[test]
-    fn reserved_layouts_have_64k_blocks() {
-        let f = LayoutField::parse_with(2, true).unwrap();
-        for (w, h, bpe, size) in [
-            (256, 256, 4, 256 << 10),
-            (128, 128, 4, 64 << 10),
-            (512, 256, 2, 256 << 10),
-            (64, 64, 8, 64 << 10),
-        ] {
-            let s = f.resolve(Dimension::Tex2d, false, false).unwrap();
-            let l = Layout::new(&desc(w, h, 1, bpe, s)).unwrap();
-            assert_eq!((l.size, l.alignment), (size, 65536), "{w}x{h}x{bpe}");
-            assert!(!l.addressable());
-        }
-        let s = f.resolve(Dimension::Tex2d, false, false).unwrap();
-        let chain = Layout::new(&desc(256, 256, 9, 4, s)).unwrap();
-        assert_eq!((chain.alignment, chain.first_tail_mip < 9), (65536, true));
-        assert_eq!(chain.size % 65536, 0);
-    }
-
-    #[test]
-    fn linear_layouts_require_one_sample() {
-        let linear = desc(256, 256, 1, 4, Swizzle::LINEAR);
-        let single = Layout::new(&linear).unwrap();
-        assert!(single.addressable());
-        assert_eq!(single.size, 256 * 256 * 4);
-
-        for samples in [2, 4, 8] {
-            let multisampled = Desc { samples, ..linear };
-            assert_eq!(Layout::new(&multisampled), Err(Error::Invalid));
-
-            let tiled = Layout::new(&Desc {
-                swizzle: Swizzle::SW_64KB_R_X,
-                ..multisampled
-            })
-            .unwrap();
-            assert_eq!(tiled.size, single.size * u64::from(samples));
         }
     }
 
@@ -1823,6 +1811,231 @@ mod tests {
 
     /// Every element of every mip and slice lands on its own address, inside
     /// the texture, and tiling then detiling gives the rows back.
+    /// `VICTORY_DETILE_FIXED_RUNS`: the fixed-size run copies give the same
+    /// bytes as the walk's own loop, both ways, for every swizzle with flips
+    /// the pipes have, every element size, odd sizes, mips, slices and 3D,
+    /// with odd pitches (the only test that turns the switch).
+    #[test]
+    fn fixed_run_copies_are_byte_exact() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let swizzles = [
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_4KB_R_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+        ];
+        let hits = FIXED_HITS.load(Relaxed);
+        let mut compared = 0;
+        for swizzle in swizzles {
+            for (bpe, block) in [(16, 4), (8, 4), (4, 1), (8, 1), (16, 1), (1, 1), (2, 1)] {
+                for (w, h, mips, depth, dim) in [
+                    (1024, 512, 4, 1, Dimension::Tex2d),
+                    (300, 172, 9, 2, Dimension::Tex2d),
+                    (64, 64, 7, 1, Dimension::Tex2d),
+                    (128, 64, 3, 8, Dimension::Tex3d),
+                ] {
+                    for (pipes, xor) in [(Pipes::SERIES_X, 0x55), (Pipes::SERIES_S, 0x2d)] {
+                        let d = Desc { block, depth, dimension: dim, ..desc(w, h, mips, bpe, swizzle) };
+                        let Ok(l) = Layout::for_gpu(&d, pipes, xor) else { continue };
+                        if l.flips.is_none() {
+                            continue;
+                        }
+                        let tiled: Vec<u8> =
+                            (0..l.size as usize).map(|i| (i * 31 + i / 251) as u8).collect();
+                        let slices = if dim == Dimension::Tex3d { 1 } else { depth };
+                        for slice in 0..slices {
+                            for mip in 0..mips {
+                                let m = l.mips[mip as usize];
+                                let row = m.width as usize * bpe as usize + 48;
+                                let plane = row * m.height as usize + 16;
+                                let len = plane * m.depth as usize;
+                                let mut out = [vec![0xa5u8; len], vec![0xa5u8; len]];
+                                let mut back = [vec![0x5au8; tiled.len()], vec![0x5au8; tiled.len()]];
+                                for (on, (out, back)) in out.iter_mut().zip(&mut back).enumerate() {
+                                    set_fixed_runs(on == 1);
+                                    l.detile(&tiled, mip, slice, out, row, plane).unwrap();
+                                    l.tile(back, mip, slice, out, row, plane).unwrap();
+                                }
+                                set_fixed_runs(false);
+                                assert!(out[0] == out[1], "{d:?} mip {mip} slice {slice} detile");
+                                assert!(back[0] == back[1], "{d:?} mip {mip} slice {slice} tile");
+                                compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+        assert!(FIXED_HITS.load(Relaxed) > hits + 50, "the fixed copies ran");
+    }
+
+    /// `cargo test --release -p victory-formats --lib detile_fixed_runs_bench
+    /// -- --ignored --nocapture`: MB/s of large BC levels with and without
+    /// `VICTORY_DETILE_FIXED_RUNS`.
+    #[test]
+    #[ignore]
+    fn detile_fixed_runs_bench() {
+        for (name, w, bpe, swizzle) in [
+            ("bc7 2048 64KB_S_X", 2048, 16, Swizzle::SW_64KB_S_X),
+            ("bc7 2048 64KB_R_X", 2048, 16, Swizzle::SW_64KB_R_X),
+            ("bc7 2048 64KB_D_X", 2048, 16, Swizzle::SW_64KB_D_X),
+            ("bc1 2048 64KB_S_X", 2048, 8, Swizzle::SW_64KB_S_X),
+            ("bc7 512 4KB_S_X", 512, 16, Swizzle::SW_4KB_S_X),
+        ] {
+            let d = Desc { block: 4, ..desc(w, w, 1, bpe, swizzle) };
+            let l = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| i as u8).collect();
+            let m = l.mips[0];
+            let row = m.width as usize * bpe as usize;
+            let len = row * m.height as usize;
+            let mut lin = vec![0u8; len];
+            let mut rates = [0.0; 2];
+            for _ in 0..3 {
+                for (on, rate) in rates.iter_mut().enumerate() {
+                    set_fixed_runs(on == 1);
+                    l.detile(&tiled, 0, 0, &mut lin, row, len).unwrap();
+                    let t = std::time::Instant::now();
+                    for _ in 0..50 {
+                        l.detile(&tiled, 0, 0, &mut lin, row, len).unwrap();
+                    }
+                    let r = (len * 50) as f64 / 1e6 / t.elapsed().as_secs_f64();
+                    *rate = f64::max(*rate, r);
+                }
+            }
+            set_fixed_runs(false);
+            println!("{name}: {:.0} MB/s off, {:.0} MB/s on ({:.2}x)", rates[0], rates[1], rates[1] / rates[0]);
+        }
+    }
+
+    /// `VICTORY_DETILE_RUN_CACHE`: detiling and tiling with the runs a layout
+    /// kept give the same bytes as finding them on each call, for every swizzle
+    /// with flips, element size, odd sizes, mips, array slices and 3D, with odd
+    /// pitches, called twice so the second call takes the kept runs; a clone
+    /// shares them and stays equal.
+    #[test]
+    fn kept_runs_are_byte_exact() {
+        let swizzles = [
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+        ];
+        let mut compared = 0;
+        for swizzle in swizzles {
+            for (bpe, block) in [(16, 4), (8, 4), (4, 1), (16, 1), (1, 1)] {
+                for (w, h, mips, depth, dim) in [
+                    (1024, 512, 4, 1, Dimension::Tex2d),
+                    (300, 172, 9, 6, Dimension::Tex2d),
+                    (128, 64, 3, 8, Dimension::Tex3d),
+                ] {
+                    let d = Desc { block, depth, dimension: dim, ..desc(w, h, mips, bpe, swizzle) };
+                    let Ok(plain) = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55) else { continue };
+                    if plain.flips.is_none() {
+                        continue;
+                    }
+                    let kept = plain.clone();
+                    assert_eq!(kept, plain);
+                    let tiled: Vec<u8> =
+                        (0..plain.size as usize).map(|i| (i * 37 + i / 241) as u8).collect();
+                    let slices = if dim == Dimension::Tex3d { 1 } else { depth };
+                    for slice in 0..slices {
+                        for mip in 0..mips {
+                            let m = plain.mips[mip as usize];
+                            let row = m.width as usize * bpe as usize + 48;
+                            let plane = row * m.height as usize + 16;
+                            let len = plane * m.depth as usize;
+                            let mut want = vec![0xa5u8; len];
+                            let mut want_back = vec![0x5au8; tiled.len()];
+                            // The plain path: the layout's cache is never filled when off,
+                            // and `plain` is only ever walked with it off.
+                            let fresh = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+                            fresh.walk_with_cache::<true>(false, &tiled, &mut want, mip, slice, row, plane);
+                            fresh.walk_with_cache::<false>(false, &want, &mut want_back, mip, slice, row, plane);
+                            for _ in 0..2 {
+                                let mut out = vec![0xa5u8; len];
+                                let mut back = vec![0x5au8; tiled.len()];
+                                kept.walk_with_cache::<true>(true, &tiled, &mut out, mip, slice, row, plane);
+                                kept.walk_with_cache::<false>(true, &out, &mut back, mip, slice, row, plane);
+                                assert!(out == want, "{d:?} mip {mip} slice {slice} detile");
+                                assert!(back == want_back, "{d:?} mip {mip} slice {slice} tile");
+                            }
+                            assert!(kept.runs.0[mip as usize].get().is_some(), "kept");
+                            assert!(fresh.runs.0[mip as usize].get().is_none(), "not kept when off");
+                            compared += 1;
+                        }
+                    }
+                    assert_eq!(kept, plain);
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+    }
+
+    /// `cargo test --release -p victory-formats --lib detile_run_cache_bench
+    /// -- --ignored --nocapture`: a whole mip chain detiled again (as a texture
+    /// refreshed again is), with and without the kept runs.
+    #[test]
+    #[ignore]
+    fn detile_run_cache_bench() {
+        set_fixed_runs(true);
+        for (name, w, bpe, block, slices, swizzle) in [
+            ("bc7 2048 64KB_S_X", 2048u32, 16u32, 4u32, 1u32, Swizzle::SW_64KB_S_X),
+            ("bc1 1024 64KB_S_X", 1024, 8, 4, 1, Swizzle::SW_64KB_S_X),
+            ("bc7 512 cube 64KB_S_X", 512, 16, 4, 6, Swizzle::SW_64KB_S_X),
+            ("bc7 256 4KB_S_X", 256, 16, 4, 1, Swizzle::SW_4KB_S_X),
+            ("bc1 128 4KB_S_X", 128, 8, 4, 1, Swizzle::SW_4KB_S_X),
+            ("rgba8 512 64KB_R_X", 512, 4, 1, 1, Swizzle::SW_64KB_R_X),
+        ] {
+            let mips = (w / block).trailing_zeros() + 1;
+            let d = Desc { block, depth: slices, ..desc(w, w, mips, bpe, swizzle) };
+            let l = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| i as u8).collect();
+            let bufs: Vec<(usize, Vec<u8>)> = l
+                .mips
+                .iter()
+                .map(|m| {
+                    let row = m.width as usize * bpe as usize;
+                    (row, vec![0u8; row * m.height as usize])
+                })
+                .collect();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..5 {
+                for (on, best) in best.iter_mut().enumerate() {
+                    set_run_cache(on == 1);
+                    let mut bufs = bufs.clone();
+                    let t = std::time::Instant::now();
+                    for _ in 0..40 {
+                        for slice in 0..slices {
+                            for (mip, (row, lin)) in bufs.iter_mut().enumerate() {
+                                let len = lin.len();
+                                l.detile(&tiled, mip as u32, slice, lin, *row, len).unwrap();
+                            }
+                        }
+                    }
+                    *best = best.min(t.elapsed().as_secs_f64() / 40.0);
+                }
+            }
+            set_run_cache(false);
+            println!(
+                "{name}: {mips} mips x {slices}: {:.1} us found each time, {:.1} us kept ({:.1}% less)",
+                best[0] * 1e6,
+                best[1] * 1e6,
+                100.0 * (1.0 - best[1] / best[0])
+            );
+        }
+        set_fixed_runs(false);
+    }
+
     #[test]
     fn addresses_are_a_bijection_and_copies_round_trip() {
         let cases = [
@@ -1960,41 +2173,6 @@ mod tests {
         assert_eq!(l.offset(0, 0, 16, 0), Ok(8192));
     }
 
-    #[test]
-    fn layouts_share_identical_swizzle_tables() {
-        for (swizzle, kind, dimension, block_log2) in [
-            (Swizzle::SW_256B_S, 0, Dimension::Tex2d, 8),
-            (Swizzle::SW_256B_D, 1, Dimension::Tex2d, 8),
-            (Swizzle::SW_4KB_S, 0, Dimension::Tex2d, 12),
-            (Swizzle::SW_4KB_D, 1, Dimension::Tex2d, 12),
-            (Swizzle::SW_64KB_S, 0, Dimension::Tex2d, 16),
-            (Swizzle::SW_64KB_D, 1, Dimension::Tex2d, 16),
-            (Swizzle::SW_4KB_S, 2, Dimension::Tex3d, 12),
-            (Swizzle::SW_64KB_S, 2, Dimension::Tex3d, 16),
-        ] {
-            for element_log2 in 0..5 {
-                let d = Desc {
-                    dimension,
-                    depth: 8,
-                    ..desc(128, 96, 7, 1 << element_log2, swizzle)
-                };
-                let first = Layout::new(&d).unwrap();
-                let second = Layout::new(&Desc {
-                    width: 32,
-                    height: 24,
-                    mips: 3,
-                    depth: 1,
-                    ..d
-                })
-                .unwrap();
-                let expected = pattern(kind, element_log2, block_log2).map(|bits| spread(&bits));
-                assert_eq!(first.pattern, &expected);
-                assert!(std::ptr::eq(first.pattern, second.pattern));
-                assert!(std::ptr::eq(first.pattern, first.clone().pattern));
-            }
-        }
-    }
-
     /// A 256x256 BC7 chain in 64 KiB `D`: one tail block holding mips 1-8,
     /// then mip 0; mip 1 sits at x = 32 elements, 32 KiB into the tail.
     #[test]
@@ -2020,150 +2198,28 @@ mod tests {
         assert_eq!(l.mips[0].offset, 8192 + 16384);
     }
 
-    /// A volume deeper than its block keeps its whole chain in the tail when
-    /// every mip's width and height fit it (addrlib's `mipChainInTail`): each
-    /// depth slab has its own tail block, holding that slab's slices of
-    /// every mip. 16x16x64 in 64 KiB `S` blocks of 32x32x16 is four slabs
-    /// of one block; mip 1's 32 slices span the first two. Addresses from
-    /// addrlib, as in [`layouts_match_addrlib`].
-    #[test]
-    fn deep_volumes_keep_their_chain_in_each_slabs_tail() {
-        let l = Layout::new(&Desc {
-            dimension: Dimension::Tex3d,
-            depth: 64,
-            ..desc(16, 16, 4, 4, Swizzle::SW_64KB_S)
-        })
-        .unwrap();
-        assert_eq!(l.block, [32, 32, 16]);
-        assert_eq!((l.first_tail_mip, l.size), (0, 4 * 65536));
-        for (mip, x, y, z, address) in [
-            (0, 0, 0, 0, 32768),
-            (0, 0, 0, 15, 42128),
-            (0, 0, 0, 16, 65536 + 32768),
-            (0, 15, 15, 63, 3 * 65536 + 49148),
-            (1, 0, 0, 0, 16384),
-            (1, 0, 0, 16, 65536 + 16384),
-            (1, 0, 0, 31, 65536 + 25744),
-            (2, 0, 0, 0, 4096),
-            (3, 1, 1, 7, 3740),
-        ] {
-            let at = l.offset(mip, x, y, z);
-            assert_eq!(at, Ok(address), "mip {mip} ({x},{y},{z})");
-        }
-    }
-
-    /// Layouts as AMD's addrlib computes them (Mesa `src/amd/addrlib` at ed09d38,
-    /// `Addr2ComputeSurfaceInfo` and `Addr2ComputeSurfaceAddrFromCoord`,
-    /// Navi 21 settings, no pipe-bank XOR): its surface size, its first mip
-    /// in the tail (`mipChainInTail` is 0; linear has no tail) and an
-    /// FNV-1a hash of the address of every element (mips in order, then
-    /// slices, rows and columns; 8 little-endian bytes each). Element sizes
-    /// 1-16 bytes, block compression, arrays, mip tails and deep volumes, in
-    /// every mode [`Layout::offset`] addresses.
-    #[test]
-    fn layouts_match_addrlib() {
-        use Dimension::{Tex1d, Tex2d, Tex3d};
-        #[rustfmt::skip]
-        let cases = [
-            // mode, dimension, element bytes, texels per element side,
-            // [width, height, depth or array], mips,
-            //     (size, first tail mip, hash)
-            (Swizzle::SW_256B_S, Tex2d, 1, 1, [83, 31, 1], 6,
-                (5120, 6, 0x435e_9cad_96ff_dd81)),
-            (Swizzle::SW_256B_D, Tex2d, 16, 4, [109, 71, 1], 6,
-                (13824, 6, 0xbc2b_b84f_c528_7cb3)),
-            (Swizzle::SW_4KB_S, Tex2d, 8, 1, [250, 175, 1], 8,
-                (495616, 4, 0x1e87_7240_4dcd_c56e)),
-            (Swizzle::SW_4KB_S, Tex2d, 16, 1, [70, 70, 3], 4,
-                (479232, 4, 0xf948_6d1d_511c_d75c)),
-            (Swizzle::SW_4KB_D, Tex2d, 1, 1, [33, 17, 1], 6,
-                (8192, 1, 0xaae1_0e3f_15a1_892e)),
-            (Swizzle::SW_64KB_S, Tex2d, 2, 1, [40, 9, 1], 3,
-                (65536, 0, 0xf7a3_7fe6_41c2_d565)),
-            (Swizzle::SW_64KB_S, Tex2d, 4, 1, [100, 60, 6], 7,
-                (786432, 1, 0xe6b7_50a0_b65e_09a3)),
-            (Swizzle::SW_64KB_S, Tex2d, 8, 1, [65, 33, 1], 7,
-                (131072, 1, 0xdf0a_7ddb_9b93_41ee)),
-            (Swizzle::SW_64KB_D, Tex2d, 16, 4, [256, 256, 1], 9,
-                (131072, 1, 0xe569_7630_03d8_3e28)),
-            (Swizzle::SW_64KB_D, Tex2d, 4, 1, [100, 60, 1], 7,
-                (131072, 1, 0xb1db_1641_adaf_77a6)),
-            (Swizzle::SW_64KB_D, Tex2d, 1, 1, [255, 129, 2], 8,
-                (262144, 1, 0xd706_42f5_9a01_5115)),
-            (Swizzle::LINEAR, Tex2d, 4, 1, [30, 20, 1], 5,
-                (10240, 5, 0x819a_9c12_81e6_40f2)),
-            (Swizzle::LINEAR, Tex2d, 2, 1, [17, 9, 3], 5,
-                (15360, 5, 0xbf1a_74f1_7803_df62)),
-            (Swizzle::LINEAR, Tex1d, 4, 1, [1000, 1, 1], 10,
-                (9216, 10, 0xd37e_f9ac_a5de_cab4)),
-            (Swizzle::SW_4KB_S, Tex3d, 4, 1, [64, 32, 16], 7,
-                (188416, 3, 0xf06b_d42a_7183_90e6)),
-            (Swizzle::SW_4KB_S, Tex3d, 4, 1, [4, 4, 16], 5,
-                (8192, 0, 0xbf87_001b_ad72_d375)),
-            (Swizzle::SW_4KB_S, Tex3d, 1, 1, [1, 1, 17], 2,
-                (8192, 0, 0xcdf4_4ee3_33e5_e03d)),
-            (Swizzle::SW_64KB_S, Tex3d, 4, 1, [16, 16, 64], 4,
-                (262144, 0, 0x5d1a_a7af_c371_e8e5)),
-            (Swizzle::SW_64KB_S, Tex3d, 1, 1, [8, 8, 128], 4,
-                (262144, 0, 0x8fec_f010_6542_6225)),
-            (Swizzle::SW_64KB_S, Tex3d, 16, 1, [33, 17, 40], 6,
-                (1966080, 3, 0xec9c_fd44_b89c_2fd5)),
-            (Swizzle::LINEAR, Tex3d, 4, 1, [9, 7, 5], 3,
-                (16640, 3, 0x6d5b_351d_4a3d_7b5a)),
-        ];
-        for (swizzle, dimension, element_bytes, block, extent, mips, expected) in cases {
-            let [width, height, depth] = extent;
-            let d = Desc {
-                dimension,
-                width,
-                height,
-                depth,
-                mips,
-                element_bytes,
-                block,
-                samples: 1,
-                swizzle,
-            };
-            let l = Layout::new(&d).unwrap();
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for (mip, m) in (0..).zip(&l.mips) {
-                let slices = if dimension == Tex3d { m.depth } else { depth };
-                for z in 0..slices {
-                    for y in 0..m.height {
-                        for x in 0..m.width {
-                            for byte in l.offset(mip, x, y, z).unwrap().to_le_bytes() {
-                                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-                            }
-                        }
-                    }
-                }
-            }
-            assert_eq!((l.size, l.first_tail_mip, h), expected, "{d:?}");
-        }
-    }
-
     /// The smaller mips lie first: they are read from the memory that holds
     /// them alone, as from the whole texture's.
     #[test]
     fn smaller_mips_need_only_the_start_of_the_texture() {
-        for swizzle in [Swizzle::SW_4KB_S, Swizzle(9)] {
-            let l = Layout::new(&Desc { block: 4, ..desc(1024, 1024, 9, 8, swizzle) }).unwrap();
-            assert_eq!(l.bytes_from(0), l.size);
-            let needs: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
-            assert!(needs.windows(2).all(|w| w[0] >= w[1]), "{needs:?}");
-            assert!(needs[3] * 4 < l.size, "{needs:?}");
-            let tiled: Vec<u8> = (0..l.size).map(|i| ((i * 7) >> 3) as u8).collect();
-            for mip in 1..9 {
-                let m = l.mips[mip as usize];
-                let pitch = m.width as usize * 8;
-                let read = |tiled: &[u8]| {
-                    let mut linear = vec![0; pitch * m.height as usize];
-                    l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize).map(|()| linear)
-                };
-                let len = l.bytes_from(mip) as usize;
-                assert_eq!(read(&tiled[..len]), read(&tiled));
-                assert_eq!(read(&tiled[..len - 1]), Err(Error::TooSmall));
-            }
+        // 1024x1024 BC1 (8-byte elements) in 4 KiB blocks: the tail (from
+        // 64x64 on), then 128x128 in two blocks, 256x256 in eight.
+        let l = Layout::new(&Desc { block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
+        assert_eq!(l.bytes_from(0), l.size);
+        let needs: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
+        assert!(needs.windows(2).all(|w| w[0] >= w[1]), "{needs:?}");
+        assert_eq!((l.bytes_from(4), l.bytes_from(8)), (4096, 4096));
+        let tiled: Vec<u8> = (0..l.size).map(|i| ((i * 7) >> 3) as u8).collect();
+        for mip in 1..9 {
+            let m = l.mips[mip as usize];
+            let pitch = m.width as usize * 8;
+            let read = |tiled: &[u8]| {
+                let mut linear = vec![0; pitch * m.height as usize];
+                l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize).map(|()| linear)
+            };
+            let len = l.bytes_from(mip) as usize;
+            assert_eq!(read(&tiled[..len]), read(&tiled));
+            assert_eq!(read(&tiled[..len - 1]), Err(Error::TooSmall));
         }
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
@@ -2206,81 +2262,6 @@ mod tests {
         );
     }
 
-    fn volume_pitch_layout(swizzle: Swizzle) -> Layout {
-        Layout::new(&Desc {
-            dimension: Dimension::Tex3d,
-            depth: 2,
-            ..desc(4, 2, 1, 4, swizzle)
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn depth_pitch_rejects_overlapping_detile() {
-        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {
-            let l = volume_pitch_layout(swizzle);
-            let tiled = vec![0x42; l.size as usize];
-            let mut linear = [0xcc; 72];
-
-            for pitch in [0, 16, 35] {
-                assert_eq!(
-                    l.detile(&tiled, 0, 0, &mut linear, 20, pitch),
-                    Err(Error::TooSmall),
-                    "{swizzle:?}, pitch {pitch}"
-                );
-
-                assert_eq!(linear, [0xcc; 72]);
-            }
-        }
-    }
-
-    #[test]
-    fn depth_pitch_rejects_overlapping_tile() {
-        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {
-            let l = volume_pitch_layout(swizzle);
-            let mut tiled = vec![0xcc; l.size as usize];
-            let linear = [0x42; 72];
-
-            for pitch in [0, 16, 35] {
-                assert_eq!(
-                    l.tile(&mut tiled, 0, 0, &linear, 20, pitch),
-                    Err(Error::TooSmall),
-                    "{swizzle:?}, pitch {pitch}"
-                );
-
-                assert!(tiled.iter().all(|&b| b == 0xcc));
-            }
-        }
-    }
-
-    #[test]
-    fn depth_pitch_accepts_exact_and_padded_slices() {
-        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {
-            let l = volume_pitch_layout(swizzle);
-
-            for pitch in [36usize, 40, 64] {
-                let len = pitch + 36;
-                let mut tiled = vec![0; l.size as usize];
-
-                let linear: Vec<u8> = (0..len).map(|i| i as u8).collect();
-
-                let mut back = vec![0xcc; len];
-
-                l.tile(&mut tiled, 0, 0, &linear, 20, pitch).unwrap();
-
-                l.detile(&tiled, 0, 0, &mut back, 20, pitch).unwrap();
-
-                for z in 0..2 {
-                    for y in 0..2 {
-                        let start = z * pitch + y * 20;
-
-                        assert_eq!(back[start..start + 16], linear[start..start + 16]);
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn volume_copy_rejects_overflowing_depth_pitch() {
         let layout = Layout::new(&Desc {
@@ -2318,5 +2299,394 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    /// Hand-checked by MiamiGame/XTP from addrlib's
+    /// `GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO` row for 32 pipes, 8 packers,
+    /// 4-byte elements: address bits 8-15 are y4^x7^y7, z2^x4^y4,
+    /// z1^y5^x6, z0^x5^y6, x6^x8^y8, x3, y3, y6^x7. Blocks are 128 x 128.
+    #[test]
+    fn hand_checked_xor_addresses() {
+        let d = Desc { depth: 2, ..desc(512, 256, 1, 4, Swizzle::SW_64KB_R_X) };
+        let l = Layout::for_gpu(&d, Pipes::SERIES_X, 0).unwrap();
+        assert_eq!(l.block, [128, 128, 1]);
+        assert_eq!(l.offset(0, 1, 0, 0), Ok(1 << 2));
+        assert_eq!(l.offset(0, 0, 16, 0), Ok((1 << 8) | (1 << 9)));
+        // x7 is the next block, and flips bits 8 and 15 inside it.
+        assert_eq!(l.offset(0, 128, 0, 0), Ok(65536 | (1 << 8) | (1 << 15)));
+        // y = 128: the row of blocks below (4 blocks a row); y7 flips bit 8.
+        assert_eq!(l.offset(0, 0, 128, 0), Ok((4 * 65536) | (1 << 8)));
+        // The array slice flips bit 11 (z0).
+        assert_eq!(l.offset(0, 0, 0, 1), Ok(l.slice_size | (1 << 11)));
+        // A base swizzle of pipe 1 flips bit 8 of every element.
+        let l2 = Layout::for_gpu(&d, Pipes::SERIES_X, 1).unwrap();
+        assert_eq!(l2.offset(0, 0, 16, 0), Ok(1 << 9));
+        // 64 KiB blocks of 32 pipes have one bank bit: base swizzle bit 7
+        // lands on address bit 15; bits above it are ignored.
+        let l3 = Layout::for_gpu(&d, Pipes::SERIES_X, 0x180).unwrap();
+        assert_eq!(l3.offset(0, 0, 0, 0), Ok(1 << 15));
+        // `Layout::new` keeps the XOR modes without addressing.
+        let n = Layout::new(&d).unwrap();
+        assert_eq!(n.offset(0, 0, 0, 0), Err(Error::Unsupported));
+    }
+
+    /// In every XOR mode, on both consoles, each element of every mip lands
+    /// on its own address inside the texture, `offset` agrees with the
+    /// copies, and tile then detile gives the rows back (the ocean maps:
+    /// 256x256 of 4 and 8 bytes).
+    #[test]
+    fn xor_modes_are_a_bijection_and_copies_round_trip() {
+        for swizzle in [
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ] {
+            for (pipes, base) in [(Pipes::SERIES_X, 0), (Pipes::SERIES_S, 0x2d), (Pipes::SERIES_X, 0x1f3)] {
+                for (w, h, bpe, mips) in [(256, 256, 4, 1), (256, 256, 8, 1), (100, 60, 4, 7), (33, 17, 1, 6)] {
+                    let l = Layout::for_gpu(&desc(w, h, mips, bpe, swizzle), pipes, base).unwrap();
+                    assert!(l.addressable(), "{swizzle:?}");
+                    let n = bpe as usize;
+                    let mut seen = vec![false; l.size as usize];
+                    let mut tiled = vec![0u8; l.size as usize];
+                    for mip in 0..mips {
+                        let m = &l.mips[mip as usize];
+                        let (mw, mh) = (m.width as usize, m.height as usize);
+                        let linear: Vec<u8> = (0..mw * mh * n).map(|i| (i * 7 + mip as usize) as u8).collect();
+                        l.tile(&mut tiled, mip, 0, &linear, mw * n, mw * mh * n).unwrap();
+                        let mut back = vec![0u8; linear.len()];
+                        l.detile(&tiled, mip, 0, &mut back, mw * n, mw * mh * n).unwrap();
+                        assert_eq!(back, linear, "{swizzle:?} {w}x{h} mip {mip}");
+                        for y in 0..mh as u32 {
+                            for x in 0..mw as u32 {
+                                let at = l.offset(mip, x, y, 0).unwrap() as usize;
+                                assert!(at + n <= seen.len());
+                                let want = &linear[(y as usize * mw + x as usize) * n..][..n];
+                                assert_eq!(&tiled[at..at + n], want, "{swizzle:?} mip {mip} ({x},{y})");
+                                assert!(!seen[at], "{swizzle:?} mip {mip} ({x},{y}) twice");
+                                seen[at..at + n].fill(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// trustno1-coder/VIctory-NVIDIA PR #892/#932: 256x256, 4-byte, 1-mip
+    /// `SW_64KB_R_X` ocean map tiled from padded linear rows (pitch 1040)
+    /// matches XCL's golden FNV-1a 64 digest on both Series S and Series X.
+    #[test]
+    fn render_xor_water_matches_both_consoles_with_padded_rows() {
+        let d = desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X);
+        let pitch = 1040usize;
+        let mut linear = vec![0xfe_u8; 256 * pitch];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let v = (y * 256 + x) as u32;
+                linear[y * pitch + x * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for (pipes, want_fnv) in [
+            (Pipes::SERIES_S, 0xc0e9_4c4e_1b16_af25_u64),
+            (Pipes::SERIES_X, 0x4952_7ce7_01b6_e325_u64),
+        ] {
+            let l = Layout::for_gpu(&d, pipes, 0).unwrap();
+            let mut tiled = vec![0xbc_u8; l.size as usize];
+            l.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in &tiled {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(h, want_fnv, "XCL SW_64KB_R_X digest mismatch for {pipes:?}");
+            for y in 0..256u32 {
+                for x in 0..256u32 {
+                    let at = l.offset(0, x, y, 0).unwrap() as usize;
+                    let got = u32::from_le_bytes(tiled[at..at + 4].try_into().unwrap());
+                    assert_eq!(got, y * 256 + x);
+                }
+            }
+            let mut back = vec![0xfe_u8; 256 * pitch];
+            l.detile(&tiled, 0, 0, &mut back, pitch, 256 * pitch).unwrap();
+            assert_eq!(back, linear);
+        }
+    }
+
+    /// What lets copies repeat one row's runs on every row: the lowest
+    /// address bit a row can flip (its y or slice bits, or the base swizzle
+    /// from bit 8 up) is one no column flips.
+    #[test]
+    fn rows_flip_a_low_bit_of_their_own() {
+        for p in patterns::PATTERNS.iter().filter(|p| p.swizzle.xor()) {
+            let d = Desc {
+                dimension: if p.thick { Dimension::Tex3d } else { Dimension::Tex2d },
+                ..desc(1, 1, 1, 1 << p.element_log2, p.swizzle)
+            };
+            let l = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), u32::MAX).unwrap();
+            let flips = l.flips.unwrap();
+            let rows = flips[1..].as_flattened().iter().fold(l.xor, |a, &f| a | f);
+            let columns = flips[0].iter().fold(0, |a, &f| a | f);
+            assert_eq!(columns & (rows & rows.wrapping_neg()), 0, "{d:?} {:?}", p.pipes);
+        }
+    }
+
+    /// addrlib has no `4KB_R_X` pattern: such a layout has a size only. The
+    /// pipe configuration changes the XOR modes' addresses, not their sizes.
+    #[test]
+    fn xor_edge_cases() {
+        let l = Layout::for_gpu(&desc(64, 64, 1, 4, Swizzle::SW_4KB_R_X), Pipes::SERIES_X, 0).unwrap();
+        assert!(!l.addressable());
+        let d = desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X);
+        let x = Layout::for_gpu(&d, Pipes::SERIES_X, 0).unwrap();
+        let s = Layout::for_gpu(&d, Pipes::SERIES_S, 0).unwrap();
+        assert_eq!((x.size, x.block), (s.size, s.block));
+        assert_ne!(x.offset(0, 77, 91, 0), s.offset(0, 77, 91, 0));
+    }
+
+    #[test]
+    fn shared_swizzle_offsets_are_reused_across_layouts() {
+        for (kind, blocks) in [
+            (0, &[8, 12, 16][..]),
+            (1, &[8, 12, 16][..]),
+            (2, &[12, 16][..]),
+        ] {
+            for &block in blocks {
+                for element in 0..5 {
+                    let shared = super::layout_pattern(kind, element, block);
+                    let again = super::layout_pattern(kind, element, block);
+                    let owned =
+                        super::pattern(kind, element, block).map(|bits| super::spread(&bits));
+                    assert_eq!(shared.as_ref(), &owned);
+                    assert!(std::ptr::eq(shared.as_ref(), again.as_ref()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_multisampling_is_rejected_while_tiled_msaa_succeeds() {
+        let linear = desc(64, 64, 1, 4, Swizzle::LINEAR);
+        assert!(Layout::new(&linear).is_ok());
+        for samples in [2, 4, 8] {
+            let d = Desc { samples, ..linear };
+            assert!(Layout::new(&d).is_err());
+            assert!(
+                Layout::new(&Desc {
+                    swizzle: Swizzle::SW_64KB_R_X,
+                    ..d
+                })
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_volume_slices_are_rejected_without_touching_buffers() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                depth: 2,
+                ..desc(4, 2, 1, 4, swizzle)
+            })
+            .unwrap();
+            let mut tiled = vec![0x42; layout.size as usize];
+            let mut linear = [0x55; 72];
+            for pitch in [0, 35] {
+                assert!(layout.detile(&tiled, 0, 0, &mut linear, 20, pitch).is_err());
+                assert!(layout.tile(&mut tiled, 0, 0, &linear, 20, pitch).is_err());
+                assert_eq!(linear, [0x55; 72]);
+                assert!(tiled.iter().all(|&v| v == 0x42));
+            }
+            assert!(layout.detile(&tiled, 0, 0, &mut linear, 20, 36).is_ok());
+        }
+    }
+
+    #[test]
+    fn texture_copies_reject_truncated_large_arrays_before_writing() {
+        let layout = Layout::new(&Desc {
+            depth: MAX_EXTENT,
+            ..desc(256, 1024, 1, 1, Swizzle::LINEAR)
+        })
+        .unwrap();
+        assert_eq!(layout.size, 1 << 32);
+        let mut tiled = [0x5a; 256];
+        let mut linear = vec![0xa5; 256 * 1024];
+        assert_eq!(
+            layout.detile(&tiled, 0, 0, &mut linear, 256, 0),
+            Err(Error::TooSmall)
+        );
+        assert!(linear.iter().all(|&byte| byte == 0xa5));
+        assert_eq!(
+            layout.tile(&mut tiled, 0, 0, &linear, 256, 0),
+            Err(Error::TooSmall)
+        );
+        assert_eq!(tiled, [0x5a; 256]);
+    }
+
+    #[test]
+    fn copy_errors_precede_writes_in_both_directions() {
+        use Error::{Invalid, TooSmall, Unsupported};
+
+        let check = |l: &Layout, (mip, slice), (row, plane), (tiled_len, linear_len), error| {
+            let mut tiled = vec![0x5a; tiled_len];
+            let mut linear = vec![0xa5; linear_len];
+            assert_eq!(
+                l.detile(&tiled, mip, slice, &mut linear, row, plane),
+                Err(error)
+            );
+            assert!(linear.iter().all(|&byte| byte == 0xa5));
+            assert_eq!(
+                l.tile(&mut tiled, mip, slice, &linear, row, plane),
+                Err(error)
+            );
+            assert!(tiled.iter().all(|&byte| byte == 0x5a));
+        };
+
+        for swizzle in [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            let l = Layout::new(&desc(64, 48, 3, 4, swizzle)).unwrap();
+            let row = 64 * 4;
+            let plane = 48 * row;
+            let tiled = l.size as usize;
+            check(&l, (0, 0), (row, plane), (tiled - 1, plane), TooSmall);
+            check(&l, (0, 0), (row, plane), (tiled, plane - 1), TooSmall);
+            check(&l, (0, 0), (row - 1, plane), (tiled, plane), TooSmall);
+            check(&l, (0, 0), (usize::MAX, 0), (tiled, plane), TooSmall);
+            check(&l, (3, 0), (row, plane), (tiled, plane), Invalid);
+            check(&l, (0, 9), (row, plane), (tiled, plane), Invalid);
+        }
+
+        let l = Layout::new(&desc(64, 48, 1, 4, Swizzle::SW_4KB_R_X)).unwrap();
+        let row = 64 * 4;
+        let plane = 48 * row;
+        let lengths = (l.size as usize, plane);
+        check(&l, (0, 0), (row, plane), lengths, Unsupported);
+
+        let l = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 4,
+            ..desc(8, 6, 1, 4, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
+        let row = 8 * 4;
+        let plane = 6 * row;
+        let lengths = (l.size as usize, 4 * plane);
+        check(&l, (0, 0), (row, plane - 1), lengths, TooSmall);
+        check(&l, (0, 0), (row, usize::MAX), lengths, TooSmall);
+        check(&l, (0, 1), (row, plane), lengths, Invalid);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plane(
+        dimension: Dimension,
+        width: u32,
+        height: u32,
+        depth: u32,
+        mips: u32,
+        element_bytes: u32,
+        block: u32,
+        swizzle: Swizzle,
+    ) -> Desc {
+        Desc { dimension, width, height, depth, mips, element_bytes, block, samples: 1, swizzle }
+    }
+
+    /// Each mip of each slice, tail mips included, has a sampled range over
+    /// bytes its elements are stored at (found through `offset`, not through
+    /// the mip offsets `sample_ranges` uses). (fxceless #559's test.)
+    #[test]
+    fn sample_ranges_cover_every_mip_of_every_slice() {
+        use Dimension::*;
+        let cases = [
+            plane(Tex2d, 2048, 2048, 1, 12, 16, 4, Swizzle::SW_64KB_D),
+            plane(Tex2d, 1024, 512, 1, 11, 4, 1, Swizzle::SW_64KB_S),
+            plane(Tex2d, 512, 512, 6, 10, 8, 4, Swizzle::SW_64KB_D),
+            plane(Tex2d, 300, 200, 1, 9, 4, 1, Swizzle::LINEAR),
+            plane(Tex2d, 256, 256, 4, 9, 4, 1, Swizzle::SW_4KB_S),
+            plane(Tex2d, 4096, 64, 1, 13, 2, 1, Swizzle::SW_64KB_D),
+        ];
+        for desc in cases {
+            let l = Layout::new(&desc).unwrap();
+            let ranges = l.sample_ranges(1024, 10_000);
+            for z in 0..l.slices {
+                for (i, m) in l.mips.iter().enumerate() {
+                    let (w, h) = (m.width, m.height);
+                    let xs: Vec<u32> = (0..w).step_by((w as usize / 16).max(1)).chain([w - 1]).collect();
+                    let ys: Vec<u32> = (0..h).step_by((h as usize / 16).max(1)).chain([h - 1]).collect();
+                    let (mut lo, mut hi) = (u64::MAX, 0);
+                    for &y in &ys {
+                        for &x in &xs {
+                            let at = l.offset(i as u32, x, y, z).unwrap();
+                            lo = lo.min(at);
+                            hi = hi.max(at + u64::from(desc.element_bytes));
+                        }
+                    }
+                    assert!(
+                        ranges.iter().any(|&(at, n)| at < hi && at + n > lo),
+                        "{desc:?}: mip {i} of slice {z} ({lo:#x}..{hi:#x}) has no range in {ranges:x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ranges are in order, apart, inside the texture, at most `most` and at
+    /// most `window` bytes each before joining, for every mode.
+    #[test]
+    fn sample_ranges_are_ordered_and_bounded() {
+        use Dimension::*;
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+            Swizzle::SW_4KB_S_X,
+        ];
+        for swizzle in swizzles {
+            for (dimension, w, h, depth, mips, bpe, block) in [
+                (Tex2d, 4096, 4096, 1, 13, 16, 4),
+                (Tex2d, 1000, 300, 64, 10, 4, 1),
+                (Tex2d, 1, 1, 1, 1, 4, 1),
+                (Tex2d, 64, 64, 6, 7, 8, 4),
+            ] {
+                let desc = plane(dimension, w, h, depth, mips, bpe, block, swizzle);
+                let Ok(l) = Layout::new(&desc) else { continue };
+                for (window, most) in [(1024u64, 32usize), (256, 4), (1 << 20, 1000)] {
+                    let r = l.sample_ranges(window, most);
+                    assert!(!r.is_empty() && r.len() <= most, "{desc:?}");
+                    let bytes: u64 = r.iter().map(|x| x.1).sum();
+                    assert!(bytes <= window * most as u64, "{desc:?}");
+                    for pair in r.windows(2) {
+                        assert!(pair[0].0 + pair[0].1 < pair[1].0, "{desc:?}: {r:x?}");
+                    }
+                    let last = r[r.len() - 1];
+                    assert!(last.1 > 0 && last.0 + last.1 <= l.size, "{desc:?}");
+                }
+            }
+        }
+    }
+
+    /// With more mips over all slices than ranges, the ranges spread over the
+    /// slices instead of staying in the first ones.
+    #[test]
+    fn capped_sample_ranges_spread_over_the_slices() {
+        let l = Layout::new(&plane(Dimension::Tex2d, 256, 256, 64, 9, 4, 1, Swizzle::SW_64KB_D)).unwrap();
+        let r = l.sample_ranges(512, 16);
+        let slices: Vec<u64> = r.iter().map(|&(at, _)| at / l.slice_size).collect();
+        assert_eq!(slices.first(), Some(&0));
+        assert!(*slices.last().unwrap() >= 56, "{slices:?}");
     }
 }

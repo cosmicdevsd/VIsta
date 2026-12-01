@@ -15,141 +15,481 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod ambient;
-#[cfg(windows)]
-mod bake;
-#[cfg(windows)]
-mod bake_keep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod barrier_skip;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod card_share;
+mod no_card;
+mod card_skip_compare;
+mod card_sync_upload;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
+mod cold_skip;
 pub mod console;
+#[cfg(windows)]
+mod copykeep;
+#[cfg(windows)]
+mod commitline;
+#[cfg(windows)]
+mod commit_rest;
+#[cfg(windows)]
+mod idle_rings;
+#[cfg(windows)]
+mod vram_cap;
+mod wait_mask;
+#[cfg(windows)]
+mod heap_pass_cap;
+#[cfg(windows)]
+mod targets_settle;
+#[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
+mod inplace_free;
+#[cfg(windows)]
+mod poolslack;
+#[cfg(windows)]
+mod staging_hold;
+#[cfg(windows)]
+mod idle_evict;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
+pub(crate) mod gpu_audit;
+pub(crate) mod query_real;
 #[cfg(windows)]
-mod cores;
+mod gpucost;
+mod gpucost_pass;
+mod gpucost_slow;
+#[cfg(feature = "mimalloc")]
+pub mod heap;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod alloc_backoff;
+#[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
+#[cfg(windows)]
+mod windowup_floor;
+#[cfg(windows)]
+mod stack_commit;
+#[cfg(windows)]
+mod buffer_ahead;
+#[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
+mod ambient_cover;
+mod ambient_day;
+#[cfg(windows)]
+mod ambient_miss;
+#[cfg(windows)]
+mod ambient_places;
+#[cfg(windows)]
+mod ambient_reflect;
+#[cfg(windows)]
+mod ambient_sky;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod bake_ahead;
+mod boot_prof;
+#[cfg(windows)]
+mod bake_check;
+#[cfg(windows)]
+mod bake_fresh;
+#[cfg(windows)]
+mod bake_name;
+#[cfg(windows)]
+mod bake_inputs;
+#[cfg(windows)]
+mod bake_publish;
+#[cfg(windows)]
+mod bake_replay;
+#[cfg(windows)]
+mod bake_reuse;
+#[cfg(windows)]
+mod bake_spread;
+#[cfg(windows)]
+mod bake_world_own;
+#[cfg(windows)]
+mod boot_cpu;
+#[cfg(windows)]
+mod bg_proc;
+#[cfg(windows)]
+mod bind_hash;
+#[cfg(windows)]
+mod root_memo;
+mod brlock;
+#[cfg(windows)]
+mod table_cbv_fast;
+mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
+#[cfg(windows)]
+mod bake_watch;
+#[cfg(windows)]
+mod bake_whole;
+#[cfg(windows)]
+mod bake_why;
+#[cfg(windows)]
+mod bake_zero;
+#[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod dred;
+#[cfg(windows)]
+mod alloc_count;
+#[cfg(windows)]
+mod consumer_gate;
+#[cfg(windows)]
+mod hang_watch;
+#[cfg(windows)]
+mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_why;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pieces_diag;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pieces_log;
+#[cfg(windows)]
+mod read_there;
+#[cfg(windows)]
+mod pieces_dump;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
+#[cfg(windows)]
+mod flight_settle;
 pub mod frame;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod book;
+mod frame_times;
+pub mod frametime;
+pub mod hitch;
+mod hitch_bind;
+pub mod host_facts;
 #[cfg(windows)]
-mod dxc;
+pub mod card_awake;
 #[cfg(windows)]
-pub mod dxr;
+mod card_constants;
 #[cfg(windows)]
-mod external;
+mod joined_apart;
+#[cfg(windows)]
+mod port_order;
+#[cfg(windows)]
+mod heap_rounds;
+#[cfg(windows)]
+mod heap_warm;
+#[cfg(windows)]
+mod round_share;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod land_aside;
+#[cfg(windows)]
+mod list_reap;
+#[cfg(windows)]
+mod output_views;
+pub mod menu;
+#[cfg(windows)]
+mod menu_shot;
+pub mod modmenu;
+#[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
+mod overlay_split;
+#[cfg(windows)]
+mod pacing;
+#[cfg(windows)]
+mod pixels;
+#[cfg(windows)]
+mod fetch_check;
+#[cfg(windows)]
+mod relay_runs;
+#[cfg(windows)]
+pub mod report;
+#[cfg(windows)]
+mod screenshot;
+#[cfg(windows)]
+mod snap;
+#[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
+mod scratch_spare;
+#[cfg(windows)]
 mod indirect;
+#[cfg(windows)]
+mod launch;
+mod load_rate;
+#[cfg(windows)]
+mod indirect_fit;
+#[cfg(windows)]
+mod cores;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod popwatch;
+#[cfg(windows)]
+mod present_audit;
+#[cfg(windows)]
+mod hold_frame;
+mod flicker_catch;
+#[cfg(windows)]
+mod present_own;
+#[cfg(windows)]
+mod send_own;
+mod raw_except;
+#[cfg(windows)]
+mod hdr_scrub;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
-mod port_journal;
-#[cfg(windows)]
-mod land;
+mod port_cbv;
 pub mod list;
-pub mod load_hold;
 #[cfg(windows)]
-mod lutwatch;
+pub mod native_rt;
+#[cfg(windows)]
+mod rt_bind;
+#[cfg(windows)]
+mod rt_diag;
+#[cfg(windows)]
+mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
-mod picked;
-#[cfg(windows)]
-mod pool;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod popwatch;
-#[cfg(windows)]
 mod primitive;
+mod heap_pass;
+/// (feedcard, #88) `VICTORY_HEAP_PASS_SPLIT`: the heap-buffers pass's slots looked at on helper threads.
+mod heap_pass_split;
 pub mod query;
-#[cfg(windows)]
-mod ram;
-#[cfg(windows)]
-mod ring_writes;
 pub mod queue;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub mod replay;
+/// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
+pub mod alias_later;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
-pub mod rtcalls;
+mod stretch;
 #[cfg(windows)]
-mod safecopy;
+mod table_defer;
+#[cfg(windows)]
+mod table_null;
+#[cfg(windows)]
+mod readable_once;
+#[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
+mod dlss;
+#[cfg(windows)]
+pub mod framegen;
+#[cfg(windows)]
+mod dlssg;
+mod dlssg_status;
+#[cfg(windows)]
+mod streamline;
+#[cfg(windows)]
+mod ngx;
+pub mod upscale;
+pub mod upscale_live;
+pub mod camera;
+pub mod camera_diag;
+pub mod camera_raw;
+pub mod camera_tag;
+mod draw_dump;
+#[cfg(windows)]
+mod heap_find;
+#[cfg(windows)]
+pub mod camera_copy;
+#[cfg(windows)]
+pub mod camera_mv;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_cache;
+#[cfg(windows)]
+mod shader_pack;
+#[cfg(windows)]
+mod shader_prefetch;
+#[cfg(windows)]
+mod wave_more;
+mod zero_out;
+mod zero_fill;
+mod shadow_idle;
+mod shadow_under;
+#[cfg(windows)]
+mod face_watch;
+mod exposure_reset_skip;
+#[cfg(windows)]
+mod exposure_watch;
+#[cfg(windows)]
+mod target_reuse;
+#[cfg(windows)]
+mod skin_watch;
+#[cfg(windows)]
+mod pixel_watch;
+mod tile_args_watch;
+#[cfg(windows)]
+mod material_demand;
+#[cfg(windows)]
+mod char_keep;
+#[cfg(windows)]
+mod full_card_char;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod bvh_premap;
+#[cfg(windows)]
+mod bvh_declare;
+#[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
+mod skin_fill;
+#[cfg(windows)]
+mod ramline;
+#[cfg(windows)]
+mod present_beside;
+#[cfg(windows)]
+mod working_set_floor;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
-pub mod stall;
+mod copy_profile;
 #[cfg(windows)]
-pub mod streamline;
+mod copy_again;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod trace_va;
+#[cfg(windows)]
+mod refresh_prof;
+#[cfg(windows)]
+mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
+#[cfg(windows)]
+mod sweep_every;
+#[cfg(windows)]
+mod card_prof;
+#[cfg(windows)]
+mod prep_cut;
+#[cfg(windows)]
+mod result_ring;
+#[cfg(windows)]
+mod read_back_pool;
+#[cfg(windows)]
+mod wide_copy;
+#[cfg(windows)]
+mod compare_apart;
+#[cfg(windows)]
+mod fresh_open;
+#[cfg(windows)]
+mod scratch_landing;
+#[cfg(windows)]
+mod submit_chunk;
+#[cfg(windows)]
+mod timeline;
+/// (critpath #88) The title's thread placement calls; `VICTORY_OWN_CPUS`, `VICTORY_TITLE_BOOST`.
+pub mod title_threads;
+/// (critpath #88) `VICTORY_TITLE_WAITS=1`: the title's threads' time in our faults, and their die.
+mod title_waits;
+/// (racefix #57) `VICTORY_TITLE_PATH=1`: the title's critical path per frame, thread by thread.
+#[cfg(windows)]
+mod title_path;
+#[cfg(windows)]
+mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
+#[cfg(windows)]
+mod windowup;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
-mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 #[cfg(windows)]
-mod tdr;
+mod tex_check;
+#[cfg(all(windows, test))]
+pub(crate) mod test_d3d12_debug;
+mod tex_early;
 #[cfg(windows)]
-mod texmod;
+mod texback;
+#[cfg(windows)]
+mod texpool;
+#[cfg(windows)]
+mod texstore;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
-mod twin;
-pub mod timeline;
+pub mod titlemem;
 #[cfg(windows)]
-pub mod titlewrite;
+mod ccd_place;
 #[cfg(windows)]
-pub mod truth;
+pub mod topology;
 #[cfg(windows)]
-pub mod titletime;
+pub mod priority;
 #[cfg(windows)]
-mod upload;
 #[cfg(windows)]
+mod defrag;
+#[cfg(windows)]
+mod loop_cap;
 mod watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wc_skip;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod default_back;
 #[cfg(windows)]
-mod texback;
-mod water;
+mod machine_load;
+mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
+#[cfg(windows)]
+pub fn place_process() {
+    ccd_place::place_process();
+}
+
+#[cfg(windows)]
+pub fn ccd_place_active() -> bool {
+    ccd_place::is_placed()
+}
+
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    ccd_place::keep_off_the_frames_cores(what);
+}
+
+#[cfg(windows)]
+pub fn off_the_frames_cores() -> usize {
+    ccd_place::off_the_frames_cores()
+}
+
+#[cfg(windows)]
+pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
-
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
-
-/// What the frame is at (`copystat::phase`), for the sampling profiler.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn frame_phase() -> u32 {
-    copystat::phase()
-}
 #[cfg(windows)]
-pub use host::set_title_dir;
+pub use screenshot::request_photo;
 #[cfg(windows)]
-pub use ring_writes::{Looked as RingLooked, look as ring_write_look, title_image as ring_write_trace_image};
+pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]
+pub use shadow::LazyAccessHold;
+#[cfg(windows)]
+pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    stream_written, title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
+    title_pages_committed,
+    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
+    writing_hold as kernel_will_write_hold, written_through_view,
 };

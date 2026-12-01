@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -137,6 +138,78 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
+    place_checked(start, len, window)
+}
+
+/// (El1xr) `VICTORY_INPLACE_WINDOWS=1` (off by default): a window of title
+/// memory outside buffers that would be a copy in the PC's memory with no
+/// card side (shaders read such a copy over the bus already) is the
+/// title's own memory instead, if it lies in private memory committed
+/// whole, the ask that makes it is sized and at least
+/// [`windows_min`] long, and [`most`] allows. Its copy (3.1 GB of them
+/// alive in train_b5m_mem, all charged to commit a second time) is not
+/// made. The card's reads of it are not cached in its L2 (feedcard: 0.91x
+/// streaming, 25x slower for the same 64 KiB read 16 times), hence only
+/// the large asks: vertex and index streams, not constants (root views
+/// are unsized asks, constant buffers small ones). What shaders write
+/// there is in title memory at once; it goes into the flights' account
+/// (`crate::port_order::account_on`) and is told written when its
+/// submission is done ([`told_written`]).
+pub(crate) fn windows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_WINDOWS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The least sized ask that makes a window in place with [`windows_on`],
+/// in bytes (`VICTORY_INPLACE_WINDOWS_MIN_KB`, 256).
+fn windows_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_INPLACE_WINDOWS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 10)
+}
+
+/// Whether a window is to be tried in place under [`windows_on`]: `ask`
+/// is the length of the ask that makes it (`None`: an unsized ask, a root
+/// view), `card` whether it gets a side on the card or in a GPU upload
+/// heap (then it stays there: the card reads it from its own memory).
+pub(crate) fn window_wanted(on: bool, ask: Option<u64>, card: bool, min: u64) -> bool {
+    on && !card && ask.is_some_and(|n| n >= min)
+}
+
+/// A window `[start, start + len)` in place under [`windows_on`] (see
+/// [`window_wanted`]); `None` leaves the caller to make its copy.
+pub(crate) fn place_window(start: u64, len: u64, ask: Option<u64>, card: bool) -> Option<Placed> {
+    if !window_wanted(windows_on(), ask, card, windows_min()) {
+        if windows_on() && !card {
+            WINDOWS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    }
+    let placed = place_checked(start, len, true);
+    if placed.is_some() {
+        WINDOWS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    placed
+}
+
+/// [`windows_on`] since the start: windows placed, windows of small or
+/// unsized asks left to their copies; then ranges shaders wrote in place
+/// told written, and their bytes.
+static WINDOWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// (El1xr) What shaders wrote in place `[at, at + len)` is done (its
+/// submission ran): the pages count as written now, so host copies and
+/// textures of the same bytes, which the card's writes do not reach
+/// through write watching, take them again. With [`windows_on`].
+pub(crate) fn told_written(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::watch::written_through_view(at, len);
+    WINDOWS[2].fetch_add(1, Ordering::Relaxed);
+    WINDOWS[3].fetch_add(len as u64, Ordering::Relaxed);
+}
+
+fn place_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -188,6 +261,8 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// slot that hold it do). Called for memory the runtime maps anew; for
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
+pub use crate::inplace_free::{before_virtual_free, free_hook_on, free_with_eviction, note_err87};
+
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
@@ -219,6 +294,19 @@ fn say() {
         s[6],
         s[7]
     );
+    if windows_on() || free_hook_on() {
+        let w: Vec<u64> = WINDOWS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "title memory in place (VICTORY_INPLACE_WINDOWS=1, asks of {} KiB and more): {} windows placed so far, {} small or unsized asks left to their copies; \
+             {} ranges shaders wrote in place told written ({} MB); {}",
+            windows_min() >> 10,
+            w[0],
+            w[1],
+            w[2],
+            w[3] >> 20,
+            crate::inplace_free::summary()
+        );
+    }
 }
 
 /// What a heap is opened on.
@@ -281,84 +369,69 @@ struct Views {
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
     pages: BTreeMap<(usize, u64), Vec<usize>>,
-    /// Of those, how many are shown more than once.
-    pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    /// Sections by handle: bytes, and whether made committed. A map (after
+    /// trustno1-coder #44 / vilocity 0f44a1706): with `VICTORY_SECTION_MB` a
+    /// request is thousands of sections.
+    sections: BTreeMap<usize, (u64, bool)>,
 }
 
-/// Read by many threads at once (write faults, landings), changed when the
-/// runtime maps or unmaps.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    views: BTreeMap::new(),
-    pages: BTreeMap::new(),
-    pages_twice: 0,
-    sections: Vec::new(),
-    whole: Vec::new(),
-});
+static VIEWS: Mutex<Views> =
+    Mutex::new(Views { views: BTreeMap::new(), pages: BTreeMap::new(), sections: BTreeMap::new() });
 
-fn views() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views() -> std::sync::MutexGuard<'static, Views> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
-}
-
-/// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
-pub fn title_memory_section_gone(section: usize) {
-    let whole = {
-        let mut v = views_mut();
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
-    };
-    if let Some(base) = whole.filter(|&base| base != 0) {
-        // SAFETY: a view of ours. Who writes through it found the section
-        // in a view the title saw and holds off its unmapping
-        // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    // (Neptune) A view of our own of a section this handle named before is of that one.
+    {
+        let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, _)) = aliases.remove(&section) {
+            if host != 0 {
+                // SAFETY: a view this module mapped.
+                unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: host as *mut c_void }) };
+            }
+        }
     }
+    let mut v = views();
+    v.sections.insert(section, (bytes, committed));
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let mut clock = crate::watch::remap_split::start(true);
     {
-        let mut v = views_mut();
+        let mut v = views();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+            // (#88) The guards' lock-free alias bits (`VICTORY_GUARD_ALIAS_SKIP`).
+            match shown.len() {
+                n if (2..=crate::watch::MANY_VIEWS).contains(&n) => crate::watch::alias_skip::note(shown, true),
+                n if n == crate::watch::MANY_VIEWS + 1 => crate::watch::alias_skip::note(shown, false),
+                _ => {}
+            }
         }
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    crate::watch::remap_split::lap(crate::watch::remap_split::Part::ViewTold, &mut clock);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
+    if crate::watch::empty_notice::skip(at, len) {
+        return;
+    }
+    let mut v = views();
     if v.views.is_empty() {
         return;
     }
@@ -373,40 +446,300 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
                 let page = base + k * K64;
-                let before = pages.len();
                 pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
+                crate::watch::alias_skip::note(&[page], false);
+                crate::watch::alias_skip::note(pages, (2..=crate::watch::MANY_VIEWS).contains(&pages.len()));
+                if pages.is_empty() {
                     v.pages.remove(&key);
                 }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
     }
 }
 
-/// The 64 KiB pages of `[start, end)` that the title shows at other
-/// addresses too, in address order, each with those; not the ones it shows
-/// in very many views (`crate::watch::MANY_VIEWS`).
-pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+/// Whether any physical-page view overlaps `[start, start + len)`.
+pub(crate) fn has_view_in(start: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let v = views();
+    if v.views.is_empty() {
+        return false;
+    }
+    if let Some((&base, &(bytes, _, _))) = v.views.range(..=start).next_back()
+        && base.saturating_add(bytes) > start
+    {
+        return true;
+    }
+    v.views.range(start.saturating_add(1)..end).next().is_some()
+}
+
+/// The title views that overlap `[start, end)`, as `(address, bytes)`.
+pub(crate) fn views_between(start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
     let v = views();
     let mut out = Vec::new();
-    if start >= end || v.pages_twice == 0 {
-        return out;
+    if let Some((&base, &(bytes, _, _))) = v.views.range(..=start).next_back()
+        && base.saturating_add(bytes) > start
+    {
+        out.push((base, bytes));
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
-        let from = start.max(base) & !(K64 - 1);
-        for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+    for (&base, &(bytes, _, _)) in v.views.range(start.saturating_add(1)..end) {
+        out.push((base, bytes));
+    }
+    out
+}
+
+/// For all title views overlapping `[start, end)` (64 KiB block-aligned),
+/// finds pages shown in `2..=MANY_VIEWS` views under a single lock hold.
+/// Returns `(aliased_source_blocks, all_aliased_blocks, peer_blocks_to_protect)`,
+/// with the block lists sorted and deduplicated.
+pub(crate) fn aliases_in_range(start: usize, end: usize) -> (u64, Vec<usize>, Vec<usize>) {
+    if start >= end {
+        return (0, Vec::new(), Vec::new());
+    }
+    let v = views();
+    if v.views.is_empty() {
+        return (0, Vec::new(), Vec::new());
+    }
+    let mut sources = 0u64;
+    let mut all_aliased = Vec::new();
+    let mut peers = Vec::new();
+    let mut visit_view = |base: usize, bytes: usize, section: usize, offset: u64| {
+        let first_block = (base / K64).max(start / K64);
+        let last_block = base.saturating_add(bytes).div_ceil(K64).min(end.div_ceil(K64));
+        for block in first_block..last_block {
+            let page_addr = block * K64;
+            let within = page_addr.wrapping_sub(base);
+            if within >= bytes || !within.is_multiple_of(K64) {
+                continue;
+            }
+            let Some(shown) = v.pages.get(&(section, offset + within as u64)) else {
                 continue;
             };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+            if shown.len() < 2 || shown.len() > crate::watch::MANY_VIEWS {
+                continue;
+            }
+            sources += 1;
+            for &alias_addr in shown {
+                let alias_block = alias_addr / K64;
+                all_aliased.push(alias_block);
+                if alias_block != block {
+                    peers.push(alias_block);
+                }
+            }
+        }
+    };
+    if let Some((&base, &(bytes, section, offset))) = v.views.range(..=start).next_back()
+        && base.saturating_add(bytes) > start
+    {
+        visit_view(base, bytes, section, offset);
+    }
+    for (&base, &(bytes, section, offset)) in v.views.range(start.saturating_add(1)..end) {
+        visit_view(base, bytes, section, offset);
+    }
+    all_aliased.sort_unstable();
+    all_aliased.dedup();
+    peers.sort_unstable();
+    peers.dedup();
+    (sources, all_aliased, peers)
+}
+
+/// All 64 KiB block indices showing the same physical pages as any block in
+/// `runs` (`(from_block, to_block)`), collected under a single lock hold,
+/// sorted and deduplicated.
+pub(crate) fn aliases_for_blocks(runs: &[(usize, usize)]) -> Vec<usize> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let v = views();
+    if v.views.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(from, to) in runs {
+        let mut b = from;
+        let end_addr = to.saturating_mul(K64);
+        while b < to {
+            let addr = b.saturating_mul(K64);
+            if let Some((&base, &(bytes, section, offset))) = v.views.range(..=addr).next_back()
+                && addr < base.saturating_add(bytes)
+            {
+                let view_end = base.saturating_add(bytes).div_ceil(K64).min(to);
+                for blk in b..view_end {
+                    let within = blk.saturating_mul(K64).wrapping_sub(base);
+                    if within < bytes
+                        && within.is_multiple_of(K64)
+                        && let Some(shown) = v.pages.get(&(section, offset + within as u64))
+                    {
+                        out.extend(shown.iter().map(|&a| a / K64));
+                    }
+                }
+                b = view_end;
+            } else if let Some((&next_base, _)) = v.views.range(addr.saturating_add(1)..end_addr).next() {
+                b = (next_base / K64).max(b + 1);
+            } else {
+                break;
             }
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
+}
+
+/// (Neptune) Views of our own of the title's sections, whole and writable, by the section's
+/// handle: the address (0: it could not be mapped) and the section's bytes.
+static ALIASES: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+
+/// For `commit_rest`: count and total bytes of whole-section mapped views kept in [`ALIASES`].
+pub(crate) fn aliases_stats() -> (usize, u64) {
+    let aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: u64 = aliases.values().map(|&(_, len)| len).sum();
+    (aliases.len(), bytes)
+}
+
+/// (Neptune) Where the bytes of title view memory `[at, at + len)` are in a view of our own of
+/// the same section: the same physical pages at an address the guards know nothing of.
+/// What is written there is in title memory at once, with no protection changed and no
+/// fault; who writes there tells the journal itself (`crate::watch::ours_through`).
+/// `None` if the range is not inside one title view, or the section cannot be mapped.
+pub(crate) fn host_alias(at: usize, len: usize) -> Option<*mut u8> {
+    let (within, bytes, section, offset, size) = {
+        let v = views();
+        let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
+        let size = v.sections.get(&section).map(|s| s.0)?;
+        (at.checked_sub(base)?, bytes, section, offset, size)
+    };
+    if len == 0 || within.checked_add(len)? > bytes || offset + (within + len) as u64 > size {
+        return None;
+    }
+    let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    let host = match aliases.get(&section) {
+        Some(a) => a.0,
+        None => {
+            // SAFETY: a section handle the runtime gave; the whole section, to read and write.
+            let host = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_READ | mem::FILE_MAP_WRITE, 0, 0, 0) }.Value as usize;
+            tracing::info!(
+                section = format_args!("{section:#x}"),
+                mb = size >> 20,
+                mapped = host != 0,
+                "a view of our own of a title section, for what shaders wrote to go into title memory through (VICTORY_QUIET_BACK=1)"
+            );
+            aliases.insert(section, (host, size));
+            host
+        }
+    };
+    (host != 0).then(|| (host + offset as usize + within) as *mut u8)
+}
+
+/// Classification of a 64 KiB title page under `VIEWS` for lazy copy-back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageViewInfo {
+    /// Page is not inside any registered `title_memory_view`.
+    Unknown,
+    /// Page is mapped into multiple title views (aliased physical frame).
+    Aliased,
+    /// Page is backed by a single registered title view: `(section, offset, section_bytes)`.
+    Single(usize, u64, u64),
+}
+
+/// Batch-classifies 64 KiB title addresses under ONE `VIEWS` lock.
+pub(crate) fn single_view_pages_batch(addrs: &[usize]) -> Vec<PageViewInfo> {
+    let v = views();
+    let mut out = Vec::with_capacity(addrs.len());
+    for &page_addr in addrs {
+        if !page_addr.is_multiple_of(K64) {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        }
+        let Some((&base, &(bytes, section, offset))) = v.views.range(..=page_addr).next_back() else {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        };
+        let within = page_addr.wrapping_sub(base);
+        if within >= bytes || within.saturating_add(K64) > bytes {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        }
+        let sec_off = offset + within as u64;
+        let Some(shown) = v.pages.get(&(section, sec_off)) else {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        };
+        if shown.len() != 1 {
+            out.push(PageViewInfo::Aliased);
+            continue;
+        }
+        let Some(sec_bytes) = v.sections.get(&section).map(|s| s.0) else {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        };
+        if sec_off.checked_add(K64 as u64).is_none_or(|e| e > sec_bytes) {
+            out.push(PageViewInfo::Unknown);
+            continue;
+        }
+        out.push(PageViewInfo::Single(section, sec_off, sec_bytes));
+    }
+    out
+}
+
+/// Writes `bytes` into `section` at `offset` through our persistent writable
+/// whole-section mapping in [`ALIASES`], avoiding per-page `MapViewOfFile` /
+/// `UnmapViewOfFile` kernel transitions during lazy copy-back materialization.
+/// Leaf lock (`ALIASES` only; never acquires `VIEWS` or `LAZY_TABLE`).
+pub(crate) fn write_section_own(
+    section: usize,
+    section_bytes: u64,
+    offset: u64,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let Some(end) = offset.checked_add(bytes.len() as u64) else {
+        return false;
+    };
+    if end > section_bytes {
+        return false;
+    }
+    let host = {
+        let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+        match aliases.get(&section) {
+            Some(&(base, size)) => (base != 0 && end <= size).then_some(base),
+            None => {
+                // SAFETY: live section handle passed by runtime (remapping flushes
+                // deferred pages before closing). Mapped whole for read/write.
+                let base = unsafe {
+                    mem::MapViewOfFile(
+                        section as _,
+                        mem::FILE_MAP_READ | mem::FILE_MAP_WRITE,
+                        0,
+                        0,
+                        0,
+                    )
+                }
+                .Value as usize;
+                aliases.insert(section, (base, section_bytes));
+                (base != 0).then_some(base)
+            }
+        }
+    };
+    let Some(base) = host else {
+        return false;
+    };
+    let Some(dst) = base.checked_add(offset as usize) else {
+        return false;
+    };
+    // SAFETY: `dst..dst+bytes.len()` lies within our persistent writable section
+    // view (`end <= section_bytes`) and does not overlap `bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+    }
+    true
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -421,16 +754,6 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         return Vec::new();
     }
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
-}
-
-/// What the 64 KiB page at `page` shows: the section's handle and the byte
-/// offset of the page in it; `None` if it is no view.
-pub(crate) fn page_view(page: usize) -> Option<(usize, u64)> {
-    let page = page - page % K64;
-    let v = views();
-    let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-    let within = page - base;
-    (within < bytes).then_some((section, offset + within as u64))
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -467,48 +790,6 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     runs
 }
 
-/// How many bytes of `[at, at + len)` views of physical pages show; `None`
-/// if no view touches it (nothing is mapped there, or memory of another
-/// kind). The runtime's own record of what it mapped: no question to the
-/// host.
-pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
-    let end = at.saturating_add(len);
-    let v = views();
-    let first = v.views.range(..=at).next_back();
-    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let (mut there, mut any) = (0u64, false);
-    for (&base, view) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from < to {
-            there += (to - from) as u64;
-            any = true;
-        }
-    }
-    any.then_some(there)
-}
-
-/// What of `[at, at + len)` views of physical pages show, in order, pieces
-/// that touch as one: (address, bytes). Empty: nothing, or memory of another
-/// kind.
-pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
-    let end = at.saturating_add(len);
-    let v = views();
-    let first = v.views.range(..=at).next_back();
-    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (&base, view) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from >= to {
-            continue;
-        }
-        match runs.last_mut() {
-            Some((run, bytes)) if *run + *bytes == from => *bytes += to - from,
-            _ => runs.push((from, to - from)),
-        }
-    }
-    runs
-}
-
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {
@@ -538,6 +819,68 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
         reached += bytes;
     }
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
+}
+
+/// Whether the title's views of committed sections show all of `[at, at +
+/// len)`: `Some(true)` if they do, end to end; `None` if any byte of it lies
+/// outside such a view (no view there, a hole, or a view of a section not
+/// made committed), for the caller to ask Windows
+/// (`crate::texture::staged_ask`).
+pub(crate) fn all_shown(at: usize, len: usize) -> Option<bool> {
+    let v = views();
+    all_shown_in(&v, at, len)
+}
+
+fn all_shown_in(v: &Views, at: usize, len: usize) -> Option<bool> {
+    let end = at.checked_add(len.max(1))?;
+    let committed = |section: usize| v.sections.get(&section).is_some_and(|s| s.1);
+    let (&base, &(bytes, section, _)) = v.views.range(..=at).next_back()?;
+    if base + bytes <= at || !committed(section) {
+        return None;
+    }
+    let mut reached = base + bytes;
+    while reached < end {
+        let &(bytes, section, _) = v.views.get(&reached)?;
+        if bytes == 0 || !committed(section) {
+            return None;
+        }
+        reached += bytes;
+    }
+    Some(true)
+}
+
+#[cfg(test)]
+#[path = "inplace_bench.rs"]
+mod bench;
+
+#[cfg(test)]
+mod all_shown_tests {
+    use super::{BTreeMap, K64, Views, all_shown_in};
+
+    /// The views answer "all there" only where views of committed sections
+    /// show every byte; a hole, a view of a section not committed, or no
+    /// view at all leaves the question to Windows.
+    #[test]
+    fn views_answer_only_where_committed_views_show_it_all() {
+        let mut v = Views { views: BTreeMap::new(), pages: BTreeMap::new(), sections: BTreeMap::new() };
+        let base = 0x1000_0000usize;
+        v.sections.insert(1, (1 << 30, true));
+        v.sections.insert(2, (1 << 30, false));
+        // Two views of section 1 back to back, a hole, then one of section 2.
+        v.views.insert(base, (K64, 1, 0));
+        v.views.insert(base + K64, (2 * K64, 1, 5 * K64 as u64));
+        v.views.insert(base + 4 * K64, (K64, 2, 0));
+        assert_eq!(all_shown_in(&v, base, 3 * K64), Some(true));
+        assert_eq!(all_shown_in(&v, base + 100, K64), Some(true));
+        assert_eq!(all_shown_in(&v, base + 2 * K64, K64), Some(true));
+        assert_eq!(all_shown_in(&v, base, 3 * K64 + 1), None, "a hole");
+        assert_eq!(all_shown_in(&v, base + 4 * K64, 16), None, "not committed");
+        assert_eq!(all_shown_in(&v, base + 3 * K64, 16), None, "no view");
+        assert_eq!(all_shown_in(&v, base - 16, 32), None, "starts before a view");
+        // A section whose handle is not known is not taken as committed.
+        v.views.insert(base + 8 * K64, (K64, 9, 0));
+        assert_eq!(all_shown_in(&v, base + 8 * K64, 16), None);
+    }
 }
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
@@ -577,74 +920,6 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
         stop = a + n;
     }
     Some((start, stop - start, section, (start as i128 - delta) as u64))
-}
-
-/// Another address of the title memory `[at, at + len)`, if it is a view of
-/// the title's pages, all of it one run of a section: in a view of ours of
-/// the whole section, which is never guarded (`crate::watch`) nor changed.
-///
-/// The section's pages are reserved and the runtime commits each before it
-/// shows it, which holds for every view of the section. The caller holds
-/// `crate::watch::title_memory_reading`: until it lets go the title sees
-/// the same pages at `at`.
-pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
-    let known = {
-        let v = views();
-        let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-            return None;
-        };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
-    };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
-    }
-    let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
-            base
-        }
-    };
-    (base != 0).then(|| base + offset as usize)
-}
-
-/// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
-/// and every address the title sees it at (0: no more); `None` if the page is
-/// in no view of a section, or in very many. While the caller holds
-/// `crate::watch::title_memory_reading`.
-pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
-    for asked in [false, true] {
-        {
-            let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-            let within = page.wrapping_sub(base);
-            if within >= bytes || !within.is_multiple_of(K64) {
-                return None;
-            }
-            let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
-                let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
-                shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
-            }
-        }
-        if asked || beside(page, K64).is_none() {
-            return None;
-        }
-    }
-    None
 }
 
 /// Whether `[at, at + len)` is private memory, all committed and
@@ -1199,9 +1474,16 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    // Sections alike in one line (`VICTORY_SECTION_MB`: thousands of them);
+    // one of a kind reads as before.
+    let mut alike: BTreeMap<(u64, bool), usize> = BTreeMap::new();
+    for &section in v.sections.values() {
+        *alike.entry(section).or_default() += 1;
+    }
+    for ((bytes, committed), count) in alike {
         lines.push(format!(
-            "census, a section of {} MB, {}",
+            "census, {} of {} MB, {}",
+            if count == 1 { "a section".to_string() } else { format!("{count} sections") },
             bytes >> 20,
             if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
         ));
@@ -1273,7 +1555,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || windows_on() {
         say();
     }
     if probe_level() == 0 {
@@ -1326,34 +1608,6 @@ pub(crate) mod tests {
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.
-    #[test]
-    fn the_views_say_how_much_of_a_range_is_there() {
-        const K64: usize = 64 << 10;
-        // Addresses nothing has: only the record is asked.
-        let at = 0x7ff1_0000_0000_usize;
-        for (block, blocks) in [(0, 1), (1, 1), (4, 2)] {
-            super::title_memory_view(at + block * K64, blocks * K64, 7, 0);
-        }
-        let shown = |from: usize, len: usize| super::shown_bytes(at + from, len);
-        assert_eq!(shown(0, 8 * K64), Some(4 * K64 as u64));
-        assert_eq!(shown(100, K64), Some(K64 as u64));
-        assert_eq!(shown(K64 + 100, 2 * K64), Some(K64 as u64 - 100));
-        assert_eq!(shown(5 * K64 + 1, 10), Some(10));
-        assert_eq!(shown(2 * K64, 2 * K64), None);
-        assert_eq!(shown(6 * K64, 2 * K64), None);
-        // The same as runs: views that touch are one, cut to the range.
-        let runs = |from: usize, len: usize| super::shown_runs(at + from, len);
-        assert_eq!(runs(0, 8 * K64), vec![(at, 2 * K64), (at + 4 * K64, 2 * K64)]);
-        assert_eq!(runs(100, K64), vec![(at + 100, K64)]);
-        assert_eq!(runs(5 * K64 + 1, 10), vec![(at + 5 * K64 + 1, 10)]);
-        assert_eq!(runs(2 * K64, 2 * K64), vec![]);
-        super::views_gone(at + K64, K64);
-        assert_eq!(shown(0, 2 * K64), Some(K64 as u64));
-        assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
-        super::views_gone(at, 8 * K64);
-        assert_eq!(shown(0, 8 * K64), None);
-    }
-
     #[test]
     fn views_say_what_one_placed_buffer_could_show() {
         let mut views = BTreeMap::new();
@@ -1436,6 +1690,7 @@ pub(crate) mod tests {
         // SAFETY: plain DXGI queries and device creation on the software
         // adapter; a card is never opened.
         unsafe {
+            crate::test_d3d12_debug::enable();
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
             let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
@@ -1443,7 +1698,7 @@ pub(crate) mod tests {
                 return None;
             }
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             device
         }
     }
@@ -1453,7 +1708,6 @@ pub(crate) mod tests {
     /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.
     #[test]
     fn warp_probe_opens_title_like_memory_and_the_gpu_sees_its_bytes() {
-        let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = warp() else { return };
         if device.cast::<ID3D12Device13>().is_err() {
             eprintln!("no ID3D12Device13 here: parts of an allocation cannot be opened");
@@ -1468,6 +1722,8 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+        // ID 1089: intentional negative test passing a SEC_RESERVE section to OpenExistingHeapFromFileMapping.
+        crate::test_d3d12_debug::assert_clean_except(&device, "inplace::probe", &[1089]);
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that
@@ -1477,7 +1733,6 @@ pub(crate) mod tests {
     /// whole is turned down without asking the host.
     #[test]
     fn warp_a_title_buffer_in_place_shows_its_bytes_at_its_offset() {
-        let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = warp() else { return };
         if device.cast::<ID3D12Device13>().is_err() {
             return;
@@ -1497,19 +1752,58 @@ pub(crate) mod tests {
             rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
             assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
             drop(placed);
-            // Half of it decommitted: turned down, the host not asked.
-            // The heap lets go of the pages a moment after its last
-            // reference, if the adapter is busy with other tests' work.
-            let gone = (0..500).any(|_| {
-                let done = mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0;
-                if !done {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                done
-            });
-            assert!(gone, "the heap keeps the pages");
+            // Half of it decommitted: turned down, the host not asked. With
+            // other tests busy on the software adapter it lets go of the
+            // heap's pages a little after the last reference: until then
+            // the decommit fails with ERROR_INVALID_PARAMETER (#66).
+            let mut tries = 0;
+            while mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) == 0 {
+                tries += 1;
+                assert!(tries < 500, "the heap's pages were not let go in 5 s");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+        crate::test_d3d12_debug::assert_clean(&device, "inplace::place_part");
+    }
+
+    /// (El1xr) `VICTORY_INPLACE_WINDOWS`: only a window with no side on
+    /// the card, made by a sized ask of the least length or more, is tried
+    /// in place: never an unsized ask (root views: constants among them),
+    /// never a small one, never one the card holds, never with the switch
+    /// off.
+    #[test]
+    fn only_large_sized_asks_of_windows_off_the_card_go_in_place() {
+        let min = 256 << 10;
+        assert!(window_wanted(true, Some(min), false, min));
+        assert!(window_wanted(true, Some(4 << 20), false, min));
+        assert!(!window_wanted(true, Some(min - 1), false, min), "a small ask: constants");
+        assert!(!window_wanted(true, Some(256), false, min));
+        assert!(!window_wanted(true, None, false, min), "an unsized ask: a root view");
+        assert!(!window_wanted(true, Some(4 << 20), true, min), "the card holds it");
+        assert!(!window_wanted(false, Some(4 << 20), false, min), "switch off");
+    }
+
+    /// (El1xr) What shaders wrote in place, once done, counts as written:
+    /// the pages are noted in the journal, so other copies of the same
+    /// bytes (which write watching never hears of, the card's writes not
+    /// being the CPU's) take them again; pages beside them are not.
+    #[test]
+    fn shader_writes_in_place_are_told_written_when_done() {
+        use crate::watch::{PAGE, was_written_since_batch};
+        // SAFETY: an allocation of the test's own, never written by anyone else.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            assert!(base != 0);
+            let page = base.next_multiple_of(PAGE) / PAGE;
+            let ask = |n: usize| was_written_since_batch(&(0..n).map(|k| (page + k, 0)).collect::<Vec<_>>());
+            assert_eq!(ask(4), vec![false; 4], "nothing written yet");
+            told_written((page + 1) * PAGE + 100, PAGE);
+            assert_eq!(ask(4), vec![false, true, true, false], "the two pages the range touches");
+            told_written((page + 3) * PAGE, 0);
+            assert!(!ask(4)[3], "an empty range tells nothing");
+            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
 

@@ -26,10 +26,10 @@
 //! index from the wave index (s3 bits 24-27) and the lane (`v_mbcnt`), and
 //! its group id from v5 of the first lane (`v_readfirstlane`: the group
 //! times the group size). Lane n exports vertex n (`exp pos`, `exp param`)
-//! and primitive n (`exp prim`: 9-bit vertex indices at bits 0, 10, 20,
-//! each with an edge flag above it, bit 31 culls); `param` entries with
-//! bit 7 are per-primitive outputs. One lane sends the output counts
-//! (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices | primitives << 12).
+//! and primitive n (`exp prim`: 10-bit vertex indices at bits 0, 10, 20,
+//! bit 31 culls); `param` entries with bit 7 are per-primitive outputs. One
+//! lane sends the output counts (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices |
+//! primitives << 12).
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
@@ -196,43 +196,7 @@ pub struct Io {
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
-    // A linked program has no stage data: what it would list is derived
-    // from the code (`crate::linked`).
-    let linked = match (&native.io, native.stage) {
-        (StageIo::Linked(l), HwStage::Ps) => Some((crate::linked::ps_inputs(p, l)?, Vec::new())),
-        (StageIo::Linked(_), HwStage::Vs) => {
-            let outputs: Vec<crate::native::VsOutput> =
-                crate::linked::vs_outputs(p).into_iter().map(|o| o.0).collect();
-            Some((Vec::new(), outputs))
-        }
-        _ => None,
-    };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
-        (StageIo::Linked(l), HwStage::Ps) => {
-            let loaded = ps_vgprs(l.input_ena)
-                .into_iter()
-                .map(|(r, i)| (Reg::V(r), i))
-                .collect();
-            let (inputs, _) = linked.as_ref().expect("derived above");
-            (loaded, &inputs[..], &[][..])
-        }
-        // The vertex id is in v0 as for any hardware vertex shader; the
-        // attributes are where the fetch rewrite put them.
-        (StageIo::Linked(l), HwStage::Vs) => {
-            let mut loaded = vec![
-                (Reg::V(0), Input::VertexId),
-                (Reg::V(2), Input::PrimitiveId),
-                (Reg::V(3), Input::InstanceId),
-            ];
-            for row in 0..l.inputs.len() as u8 {
-                for channel in 0..4 {
-                    let input = Input::Attribute { row, channel };
-                    loaded.push((Reg::V(crate::linked::attribute_vgpr(row, channel)), input));
-                }
-            }
-            let (_, outputs) = linked.as_ref().expect("derived above");
-            (loaded, &[][..], &outputs[..])
-        }
         (
             StageIo::Ps {
                 inputs, input_addr, ..
@@ -246,7 +210,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .collect();
             (loaded, &inputs[..], &[][..])
         }
-        (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
+        (StageIo::Vs { inputs, outputs, .. }, HwStage::Vs) => {
             let mut loaded = vec![
                 (Reg::V(0), Input::VertexId),
                 (Reg::V(2), Input::PrimitiveId),
@@ -263,7 +227,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
             (loaded, &[][..], &outputs[..])
         }
-        (StageIo::Gs(_), HwStage::Gs) if p.geometry.is_some() => (vec![], &[][..], &[][..]),
         // Compute: thread ids in v0-v2, group ids and the group info in the
         // SGPRs after the user data.
         (StageIo::Cs(cs), HwStage::Cs) => {
@@ -406,7 +369,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         defs: &defs,
         phis: &phis,
     };
-    let mut first_halves = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -420,7 +382,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                             io.interps
                                 .push((site, Interp::Vertex { attribute, vertex }));
                         }
-                        ("v_interp_p1_f32", _) => first_halves.push((site, attribute)),
+                        ("v_interp_p1_f32", _) => {}
                         ("v_interp_p2_f32", Operand::Vector { reg, .. }) => {
                             let Operand::Vector { reg: d, .. } = *dst else {
                                 return Err(unsupported(at, "an interpolation operand"));
@@ -440,9 +402,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     }
                 }
                 Fields::Valu(v) if name.starts_with("v_interp_") => match name {
-                    "v_interp_p1ll_f16" => {
-                        first_halves.push((site, attribute(inst, &v.src[0])?));
-                    }
+                    "v_interp_p1ll_f16" => {}
                     "v_interp_p2_f16" => {
                         let attribute = attribute(inst, &v.src[0])?;
                         let read = |k: usize| match v.src.get(k) {
@@ -498,52 +458,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 }
                 _ => {}
             }
-        }
-    }
-    if first_halves.is_empty() {
-        return Ok(io);
-    }
-    // A loaded i/j pair normally becomes one host interpolation: its first
-    // half need not be evaluated. A first half also read as data (or used
-    // without a second half) must keep P0 + i * P10. Follow phi uses too,
-    // without forcing ordinary pairs to read per-vertex attributes.
-    let folded: std::collections::HashSet<_> = io
-        .interps
-        .iter()
-        .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
-        .collect();
-    let mut used: std::collections::HashSet<_> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, blk)| {
-            blk.insts
-                .iter()
-                .enumerate()
-                .map(move |(i, inst)| ((b, i), inst))
-        })
-        .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
-        .collect();
-    loop {
-        let before = used.len();
-        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if used.contains(&phi.value) {
-                used.extend(&phi.args);
-            }
-        }
-        if used.len() == before {
-            break;
-        }
-    }
-    for (site, attribute) in first_halves {
-        if !io.interps.iter().any(|(s, _)| *s == site)
-            && p.blocks[site.0].insts[site.1]
-                .writes
-                .iter()
-                .any(|w| used.contains(&w.1))
-        {
-            io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
     Ok(io)
@@ -812,50 +726,6 @@ mod tests {
     }
 
     #[test]
-    fn first_halves_read_through_a_phi_keep_their_partial_values() {
-        let p = program(&[
-            0xBF06_8000, // s_cmp_eq_u32 s0, 0
-            0xBF85_0002, // s_cbranch_scc1 -> second first half
-            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
-            0xBF82_0001, // s_branch -> export
-            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
-            0xF800_180F,
-            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
-            S_ENDPGM,
-        ]);
-        let io = raise(&p, &pixel(vec![TEXCOORD], 2)).unwrap();
-        assert_eq!(io.interps.len(), 2);
-        assert!(
-            io.interps
-                .iter()
-                .all(|(_, i)| matches!(i, Interp::Weighted { .. }))
-        );
-    }
-
-    #[test]
-    fn a_standalone_f16_first_half_is_weighted() {
-        let p = program(&[
-            0xD742_0002,
-            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
-            0xF800_180F,
-            0x0202_0202,
-            S_ENDPGM,
-        ]);
-        let io = raise(
-            &p,
-            &pixel(
-                vec![PsInput {
-                    fp16: true,
-                    ..TEXCOORD
-                }],
-                2,
-            ),
-        )
-        .unwrap();
-        assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
-    }
-
-    #[test]
     fn mesh_inputs_and_primitive_export() {
         let mesh = |words: &[u32]| {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -952,5 +822,45 @@ mod tests {
                 (3, Input::Position(1)),
             ]
         );
+    }
+
+    #[test]
+    fn vertex_clip_and_cull_exports_are_position_rows() {
+        // A vertex program's second and third position exports carry the
+        // clip and cull distances; raising names them by row only and the
+        // signature decides which distance each channel is.
+        let code: Vec<u8> = [
+            0xF800_00CFu32,
+            0x0302_0100, // exp pos0, v0, v1, v2, v3
+            0xF800_00DF,
+            0x0302_0100, // exp pos1, v0, v1, v2, v3
+            0xF800_08EF,
+            0x0302_0100, // exp pos2 (cull and clip rows), done
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+                fetch: vec![],
+            },
+            code,
+        };
+        let io = raise(&p, &native).unwrap();
+        let targets: Vec<Target> = io.exports.iter().map(|e| e.target).collect();
+        assert_eq!(
+            targets,
+            [Target::Position(0), Target::Position(1), Target::Position(2)]
+        );
+        assert!(io.exports[2].done);
     }
 }

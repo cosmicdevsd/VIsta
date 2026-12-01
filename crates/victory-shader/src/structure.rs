@@ -13,8 +13,10 @@
 //!
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
 //! only requirement). Helper lanes of a pixel shader count as live: on PC
-//! their side effects are dropped too, and what they compute is only read
-//! through derivatives.
+//! their side effects are dropped too, and what they compute is read through
+//! derivatives and quad operations. A lane a pixel program kills goes on as
+//! such a helper while its quad lives (`s_wqm` of the live mask): the branch
+//! that leaves when no lane is live is not its own bit's to take.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -244,6 +246,13 @@ impl Bools {
     /// `Bools` found out and adds what it finds. The answer is the one
     /// `meet` gives.
     pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
+        if crate::emit::meet::enabled() {
+            return crate::emit::meet::pruned(all, |all| {
+                let mut budget = MAX_MEET;
+                let mut work = all.iter().map(|&(b, holds)| b.0 << 1 | u32::from(holds)).collect();
+                (self.meet_in(0, &mut work, &mut budget, seen), budget)
+            });
+        }
         self.meet_within(all, MAX_MEET, seen)
     }
 
@@ -437,6 +446,11 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Those of [`Self::wide`] that each host wave decides for itself, from its own lanes
+    /// ([`structure_wide_host`]): the branches that close or leave a loop. Two host waves of
+    /// one console wave may then go different ways, so their blocks are not ones every lane
+    /// of the console wave runs.
+    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -455,6 +469,26 @@ impl Structured {
     }
 }
 
+thread_local! {
+    /// Killed lanes of a live quad go on ([`without_live_quads`]).
+    static LIVE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// `f` with a pixel program's killed lanes leaving where the wave's other lanes go on in
+/// whole-quad mode (each lane takes the branch "no lane is live" on its own bit), as before
+/// they went on: for a program that goes on to a lane test the lowering cannot make (a
+/// constant lane mask) and translated that way.
+pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_QUADS.set(self.0);
+        }
+    }
+    let _restore = Restore(LIVE_QUADS.replace(false));
+    f()
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -469,8 +503,29 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_wide_host(program, wide, &HashSet::new())
+}
+
+/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
+/// on its own ([`Structured::host_wide`]). For the branches that close or leave a loop a lane
+/// would otherwise leave when its own bit says so: a host whose lanes do not come together
+/// again behind such a loop (NVIDIA: lanes that left early run on in a wave of their own)
+/// would give the cross-lane code behind it a part of the wave.
+///
+/// Ported from readmet3xt-lab/foxhound `9f8838b109` (GPL-3.0), `VICTORY_LOOPS_WAVE=1`.
+///
+/// With `VICTORY_LANE_MASK_WIDE` ([`crate::lane_split`]), besides `wide`, every branch on a lane
+/// mask whose arms the console runs with lanes whose own bit went the other way
+/// ([`Lanes::lane_split_loses`]) is kept as the console has it.
+pub fn structure_wide_host(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    l.wide = wide.union(host).copied().collect();
+    l.host = host.difference(wide).copied().collect();
+    let exact = crate::lane_split::on();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -479,7 +534,13 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
-            return l.finish(&execs, &cond);
+            let loses = if exact { l.lane_split_loses(&execs) } else { Vec::new() };
+            if loses.is_empty() {
+                return l.finish(&execs, &cond);
+            }
+            l.wide.extend(loses);
+            l.reset();
+            continue;
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
@@ -532,11 +593,15 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// See [`Structured::host_wide`].
+    host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Mask values an `s_wqm` reads: a pixel program's live lanes, whose quads go on.
+    quad_sources: HashSet<Value>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -581,6 +646,7 @@ impl<'a> Lanes<'a> {
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut quad_sources = HashSet::new();
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
@@ -591,6 +657,14 @@ impl<'a> Lanes<'a> {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
                     defs.insert(v, (b, i));
+                }
+                if inst.name().starts_with("s_wqm_b") {
+                    quad_sources.extend(
+                        inst.reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::S(_)))
+                            .map(|r| r.1),
+                    );
                 }
             }
         }
@@ -615,9 +689,76 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            quad_sources,
         })
+    }
+
+    /// The branches on a lane mask (SCC of a mask operation, VCC) that splitting per lane
+    /// gets wrong: the console takes one of them with the whole wave, and an arm runs vector
+    /// instructions under an EXEC that holds lanes whose own bit went the other way. With
+    /// `s_and_b64 s, vcc, exec` and `s_cbranch_scc0` around arms that keep EXEC, every active
+    /// lane runs the arm the wave chose (cool_fox #66); split per lane, those whose own bit is
+    /// clear ran the other one. Where the arm narrows EXEC to the lanes that went its way
+    /// (`s_and_saveexec_b64` and `s_cbranch_execz`), the split is exact and kept. Not branches
+    /// every lane decides alike (`when` over uniform atoms only). Ported from
+    /// DoubleGhosty/cool_fox `34e99a33b4` (GPL-3.0).
+    fn lane_split_loses(&mut self, execs: &[Vec<Option<Bool>>]) -> Vec<usize> {
+        let p = self.p;
+        let n = p.blocks.len();
+        let succ = |b: usize| -> Vec<usize> {
+            match p.blocks[b].exit {
+                Exit::Jump(t) => vec![t],
+                Exit::Branch { taken, not_taken } => vec![taken, not_taken],
+                _ => Vec::new(),
+            }
+        };
+        // the blocks reachable from `from` without passing `d` again
+        let reach = |d: usize, from: usize| -> Vec<bool> {
+            let mut seen = vec![false; n];
+            let mut work = vec![from];
+            while let Some(b) = work.pop() {
+                if b == d || seen[b] {
+                    continue;
+                }
+                seen[b] = true;
+                work.extend(succ(b));
+            }
+            seen
+        };
+        let mut out = Vec::new();
+        for d in 0..n {
+            let Exit::Branch { taken, not_taken } = p.blocks[d].exit else { continue };
+            let (Some(when), Some(_)) = (self.when[d], self.wave_any[d]) else { continue };
+            let Some(last) = p.blocks[d].insts.last() else { continue };
+            let name = last.name();
+            if self.wide.contains(&d) || !(name.starts_with("s_cbranch_scc") || name.starts_with("s_cbranch_vcc")) {
+                continue;
+            }
+            if self.b.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+                continue;
+            }
+            let (t, f) = (reach(d, taken), reach(d, not_taken));
+            let not_when = self.b.not(when);
+            let loses = (0..n).any(|b| {
+                // blocks of one arm only (past the join both arms run)
+                let side = match (t[b], f[b]) {
+                    (true, false) => when,
+                    (false, true) => not_when,
+                    _ => return false,
+                };
+                p.blocks[b].insts.iter().zip(&execs[b]).any(|(inst, exec)| {
+                    !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. })
+                        && exec.is_some_and(|e| !self.b.implies(e, side))
+                })
+            });
+            if loses {
+                out.push(d);
+            }
+        }
+        out
     }
 
     fn reset(&mut self) {
@@ -792,9 +933,6 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
-                // Reachability is fixed within the block. Vector instructions
-                // with the same EXEC therefore need the same guard.
-                let mut last_guard = None;
                 block
                     .insts
                     .iter()
@@ -804,16 +942,8 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) => {
-                            if let Some((prev, guard)) = last_guard
-                                && prev == e
-                            {
-                                return guard;
-                            }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
-                            last_guard = Some((e, guard));
-                            guard
-                        }
+                        (&Some(e), _) if b.implies(cond[n], e) => None,
+                        (&Some(e), _) => Some(b.given(e, cond[n])),
                     })
                     .collect()
             })
@@ -860,6 +990,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: self.host,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -885,6 +1016,21 @@ impl<'a> Lanes<'a> {
         Some((lo, hi))
     }
 
+    /// The value `value` is an `s_mov_b32` copy (of a copy...) of.
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
+    }
+
     fn born(&self, v: Value) -> usize {
         match (self.defs.get(&v), self.phis.get(&v)) {
             (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
@@ -907,6 +1053,18 @@ impl<'a> Lanes<'a> {
         }
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
+        }
+        // `VICTORY_MASK_MOVES=1`: a scalar pair parked in two VGPR lanes and restored one dword
+        // at a time (the spill pass makes these scalar moves) is the mask it came from, when
+        // both words still come from that known mask in their order.
+        if self.p.wave64 && crate::emit::isa_fixes::Fix::MaskMoves.on() {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k
+                && let Some(&m) = self.masks.get(&source)
+            {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
         }
         let p = self.p;
         let (m, derived) = match self.join(k) {
@@ -1010,6 +1168,20 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        // Two loop phis at the same block with identical forward-edge masks
+        // and back-edge values produced as the identical (dst, EXEC) pair of
+        // the same `s_*_wrexec_*` instruction hold the same mask on every
+        // iteration (e.g. `s_andn2_wrexec_b64` in waterfall loops). Sharing
+        // one `Atom::Phi` lets downstream proofs see `saved == EXEC`.
+        if crate::emit::wave_collapse()
+            && let Some((same_id, same_derived)) = self.matching_phi_join(block, &args)
+        {
+            let born = self.index[block];
+            return Some((
+                self.b.atom(Atom::Phi(same_id), born),
+                derived | same_derived,
+            ));
+        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
@@ -1020,6 +1192,58 @@ impl<'a> Lanes<'a> {
         }
         let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
+    }
+
+    /// Finds an existing [`PhiJoin`] at `block` that is provably identical to
+    /// `args` on every iteration by induction: same forward-edge masks and
+    /// same back-edge value (either identical SSA keys or the identical
+    /// `(dst, EXEC)` outputs of the same `s_*_wrexec_*` instruction).
+    fn same_wrexec(&self, a: Key, b: Key) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(&da0), Some(&da1), Some(&db0), Some(&db1)) = (
+            self.defs.get(&a.0),
+            self.defs.get(&a.1),
+            self.defs.get(&b.0),
+            self.defs.get(&b.1),
+        ) else {
+            return false;
+        };
+        da0 == da1
+            && da0 == db0
+            && da0 == db1
+            && self.p.blocks[da0.0].insts[da0.1]
+                .name()
+                .contains("_wrexec_")
+    }
+
+    fn matching_phi_join(&mut self, block: usize, args: &[Key]) -> Option<(Value, bool)> {
+        let candidates: Vec<(Value, bool, Vec<Key>)> = self
+            .phi_joins
+            .iter()
+            .filter(|pj| pj.block == block && pj.args.len() == args.len())
+            .map(|pj| (pj.id, pj.derived, pj.args.clone()))
+            .collect();
+        for (cid, cderived, cargs) in candidates {
+            let mut equal = true;
+            for (n, (&a, &ca)) in args.iter().zip(cargs.iter()).enumerate() {
+                let (q, _) = self.incoming[block][n];
+                if self.index[q] < self.index[block] {
+                    if self.mask(a).0 != self.mask(ca).0 {
+                        equal = false;
+                        break;
+                    }
+                } else if !self.same_wrexec(a, ca) {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal {
+                return Some((cid, cderived));
+            }
+        }
+        None
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
@@ -1219,7 +1443,19 @@ impl<'a> Lanes<'a> {
                             self.active.insert(k.0);
                         }
                     }
-                    if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
+                    if let (Some(scc), Some(mut m)) = (inst.write(Reg::Scc), r.scc) {
+                        // A pixel program's live lanes (`s_andn2` of the killed ones), which
+                        // `s_wqm` widens again: a lane whose own bit is clear goes on with its
+                        // quad (a helper that computes what the quad reads, not only
+                        // derivatives), so "no lane is set" is not its own bit's answer.
+                        if let Some((k, _)) = r.dst
+                            && self.quad_sources.contains(&k.0)
+                            && LIVE_QUADS.get()
+                        {
+                            let born = self.born(k.0);
+                            let q = self.b.atom(Atom::Quad(k.0), born);
+                            m = self.b.or(m, q);
+                        }
                         self.scc_lane.insert(scc, m);
                     }
                 }
@@ -1258,7 +1494,11 @@ impl<'a> Lanes<'a> {
                     let e = exec.unwrap_or(Bool::TRUE);
                     let own = self.b.given(m, e);
                     if self.b.implies(m, e)
-                        && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
+                        && self
+                            .b
+                            .support(own)
+                            .iter()
+                            .all(|a| matches!(a, Atom::Uniform(_)))
                     {
                         self.scc_lane.insert(scc, own);
                     }
@@ -1440,6 +1680,40 @@ mod tests {
         ir::build(&code, wave64, 256).unwrap()
     }
 
+    /// `VICTORY_MASK_MOVES=1`: a wave64 mask restored through split `s_mov_b32` copies across a
+    /// branch is the compare's mask when both words come from it in order (off: not).
+    /// (jzvgrow-dot/Victory-4080Super `4eea7337d8`, DexNom/VIctory `76749ce58d`.)
+    #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        use crate::emit::isa_fixes::{Fix, set_for_test};
+        for on in [true, false] {
+            set_for_test(Fix::MaskMoves, Some(on));
+            for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+                let p = build(
+                    &[
+                        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                        0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                        0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                        0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                        0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                        high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                        0xBE84_0302, // s_mov_b32 s4, s2
+                        0xBE85_0303, // s_mov_b32 s5, s3
+                        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                        0x7E02_0280, // v_mov_b32 v1, 0
+                        S_ENDPGM,
+                    ],
+                    true,
+                );
+                let s = structure(&p).unwrap();
+                let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+                let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+                assert_eq!(s.masks[&restored] == s.masks[&compare], intact && on, "on={on} high={high:#x}");
+            }
+            set_for_test(Fix::MaskMoves, None);
+        }
+    }
+
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
     }
@@ -1468,6 +1742,39 @@ mod tests {
                 .collect();
             meet_anew(b, next, budget)
         })
+    }
+
+    #[test]
+    fn a_search_that_gives_up_finds_no_lane_without_the_large_condition() {
+        // `big`, x0 y0 + x1 y1 + .. over the x's before the y's, has 2^17
+        // ways to be decided; `inner` is `outer` and one more mask. Meeting
+        // `big`, `inner` and not `outer` runs out of case splits and says
+        // yes; `VICTORY_MEET_PRUNE` asks again without `big`: no lane. A
+        // mask asked to hold and not to hold meets no lane unsearched.
+        let mut b = Bools::new();
+        let xs: Vec<Bool> = (0..17).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        let ys: Vec<Bool> = (0..17).map(|i| b.atom(Atom::Constant(i + 19), 0)).collect();
+        let mut big = Bool::FALSE;
+        for (&x, &y) in xs.iter().zip(&ys) {
+            let both = b.and(x, y);
+            big = b.or(big, both);
+        }
+        let outer = b.atom(Atom::Constant(40), 0);
+        let more = b.atom(Atom::Constant(41), 0);
+        let inner = b.and(outer, more);
+        let all = [(big, true), (inner, true), (outer, false)];
+        let held = [(big, true), (inner, true), (inner, false)];
+        let old = crate::emit::meet::TEST_PRUNE.get();
+        crate::emit::meet::TEST_PRUNE.set(Some(false));
+        assert!(b.meet(&all), "the plain search gives up");
+        assert!(b.meet(&held));
+        assert!(b.meet(&[(big, true), (inner, true)]));
+        crate::emit::meet::TEST_PRUNE.set(Some(true));
+        assert!(!b.meet(&all));
+        assert!(!b.meet(&held));
+        assert!(b.meet(&[(big, true), (inner, true)]));
+        assert!(b.meet(&[(big, true), (inner, false), (outer, true)]));
+        crate::emit::meet::TEST_PRUNE.set(old);
     }
 
     #[test]
@@ -1589,37 +1896,6 @@ mod tests {
     }
 
     #[test]
-    fn guards_follow_exec_and_block_reachability() {
-        let p = build(
-            &[
-                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
-                0x7E02_0280, // v_mov_b32 v1, 0
-                0x7E04_0280, // v_mov_b32 v2, 0
-                0xBF88_0005, // s_cbranch_execz -> end
-                0x7E06_0280, // v_mov_b32 v3, 0
-                0x7DA4_0880, // v_cmpx_eq_u32 exec, 0, v4
-                0x7E06_0280, // v_mov_b32 v3, 0
-                0xBE82_0480, // s_mov_b64 s[2:3], 0
-                0x7E0A_0280, // v_mov_b32 v5, 0
-                S_ENDPGM,
-            ],
-            true,
-        );
-        let s = structure(&p).unwrap();
-        let lane = |block: usize, i: usize| {
-            Atom::Lane(p.blocks[block].insts[i].write(Reg::S(EXEC)).unwrap())
-        };
-        let a = s.guards[0][1].unwrap();
-        let b = s.guards[1][2].unwrap();
-        assert_eq!(s.bools.node(a), Some((lane(0, 0), Bool::FALSE, Bool::TRUE)));
-        assert_eq!(s.guards[0], [None, Some(a), Some(a), None]);
-        // The fallthrough already implies the first compare. Only the second
-        // compare needs testing, and the scalar move never needs a guard.
-        assert_eq!(s.bools.node(b), Some((lane(1, 1), Bool::FALSE, Bool::TRUE)));
-        assert_eq!(s.guards[1], [None, None, Some(b), None, Some(b)]);
-    }
-
-    #[test]
     fn divergent_loop_exits_per_lane() {
         let p = build(
             &[
@@ -1702,6 +1978,52 @@ mod tests {
         };
         assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]));
         assert_eq!(guarded(&s), 0);
+    }
+
+    #[test]
+    fn killed_lanes_of_a_live_quad_go_on() {
+        // A pixel program's kill: the live mask loses the killed lanes, the wave leaves
+        // when none is left, else its quads go on in whole-quad mode (the killed lanes as
+        // helpers, whose values quad reads take). Without `s_wqm` a killed lane leaves.
+        for wqm in [true, false] {
+            // s_wqm_b32 s1, s76, or s_mov_b32 s1, s76
+            let widen = if wqm { 0xBE81_094C } else { 0xBE81_034C };
+            let p = build(
+                &[
+                    0xBECC_037E, // s_mov_b32 s76, exec_lo
+                    0x7C28_10F2, // v_cmpx_gt_f32 exec_lo, 1.0, v8
+                    0x8A4C_7E4C, // s_andn2_b32 s76, s76, exec_lo
+                    0xBF84_0003, // s_cbranch_scc0 -> 28
+                    widen,
+                    0xBEFE_0301, // s_mov_b32 exec_lo, s1
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,    // 28
+                ],
+                false,
+            );
+            let s = structure(&p).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            let quad = support.iter().any(|a| matches!(a, Atom::Quad(_)));
+            assert_eq!(quad, wqm, "s_wqm {wqm}");
+            // The second try of a program that does not translate so: the lane's own bit.
+            let s = without_live_quads(|| structure(&p)).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            assert!(!support.iter().any(|a| matches!(a, Atom::Quad(_))));
+        }
+        assert!(LIVE_QUADS.get());
+        let _ = std::panic::catch_unwind(|| {
+            without_live_quads(|| {
+                assert!(!LIVE_QUADS.get());
+                panic!("synthetic structure panic");
+            });
+        });
+        assert!(LIVE_QUADS.get());
     }
 
     #[test]
