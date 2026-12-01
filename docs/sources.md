@@ -58,8 +58,15 @@ So:
    fever308): what the card wrote is copied back into a title page only when the CPU touches
    it, and unread page versions are kept on the device. The copy loop's other half (8 to 10 ms
    a frame of copying back in the VI-BR logs here). About 1,450 lines over the guards, the
-   relay, `inplace` and file I/O, opt-in even there; El1xr reworked the same code, so it is a
-   port with its own tests, made after a baseline run.
+   relay, `inplace` and file I/O, opt-in even there. **Mapped on 1 December:** it stands on a
+   permanent side view of title memory (`inplace::beside`, a second mapping of the same pages
+   written through while the title's view is guarded), which El1xr does not have (AnyXboxX took
+   it from Vice-Tay; VI-BR has it for `VICTORY_STORE_BESIDE`), and on six more helpers El1xr
+   lacks (`beside_for_pager`, `views_of_section_all`, `sections_in`, `readable_view`,
+   `left_alone`, `ensure_handler`); El1xr's guards are sharded where AnyXboxX's are one lock.
+   So the port is the side view first, then the readback: likely over 3,000 lines in the
+   protection and fault code, testable only in game. Not started; its own project after a
+   baseline run.
 3. ~~Indexed heap buffer spans~~ (Mandy, `LEONIDA_INDEX_HEAP_SPANS`): not needed. El1xr's
    heap pass already looks only at changed slots (`VICTORY_HEAP_PASS_DIRTY`), spreads and caps
    its safety net and runs on 4 threads.
