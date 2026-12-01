@@ -126,6 +126,23 @@ pub(crate) fn series_s() -> Vec<(String, String)> {
     ]
 }
 
+/// VIsta's Series X, over El1xr's set: the scene rendered smaller and
+/// upscaled by NVIDIA DLSS (`VICTORY_UPSCALE=dlss`,
+/// `VICTORY_UPSCALE_QUALITY=quality`: 1706x960 for a 2560x1440 output).
+/// The run of 1 December on the 3080 rendered the full 2560x1440 with no
+/// upscaler: the card about 68 % busy at 18 to 19 fps (84 % in 8,000-draw
+/// scenes), the copy-back thread waiting 31 ms a frame for it, and the card
+/// full (8,977 MB in use against a line of 8,595 MB), so textures were
+/// refused. Preparing took only 18 to 24 ms. DLSS upscaling runs on any RTX
+/// card (its frame generation needs an RTX 40 or 50). The menu's Upscaler
+/// and Quality (the settings file) still win.
+pub(crate) fn series_x() -> Vec<(String, String)> {
+    vec![
+        ("VICTORY_UPSCALE".to_owned(), "dlss".to_owned()),
+        ("VICTORY_UPSCALE_QUALITY".to_owned(), "quality".to_owned()),
+    ]
+}
+
 /// Whether this run is a Series S's: `--console series-s` (or `=series-s`),
 /// or `VICTORY_CONSOLE=series-s`, which wins over the flag as the engine's
 /// own choice of console does.
@@ -150,6 +167,8 @@ pub(crate) fn settings(low: Option<&str>, logical: usize, series_s_run: bool) ->
     all.extend(vista(logical));
     if series_s_run {
         all.extend(series_s());
+    } else {
+        all.extend(series_x());
     }
     let mut out: Vec<(String, String)> = Vec::with_capacity(all.len());
     for (k, v) in all {
@@ -281,6 +300,9 @@ mod tests {
         let (x, _) = settings(Some("RAM"), 16, false);
         assert_eq!(value(&x, "VICTORY_RESOLUTION"), None, "Series X keeps the monitor's size");
         assert_eq!(value(&x, "VICTORY_SKIP_RT_SKIN"), None, "Series X keeps the skinning (a GPU hang without it)");
+        assert_eq!(value(&x, "VICTORY_UPSCALE").as_deref(), Some("dlss"), "Series X renders smaller with DLSS");
+        assert_eq!(value(&x, "VICTORY_UPSCALE_QUALITY").as_deref(), Some("quality"));
+        assert_eq!(value(&s, "VICTORY_UPSCALE"), None, "Series S keeps the title's own FidelityFX");
     }
 
     #[test]
