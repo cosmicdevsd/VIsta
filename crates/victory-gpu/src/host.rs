@@ -11625,7 +11625,7 @@ impl Meter {
             ),
             None => format!("{fps:.0} fps"),
         };
-        let text = format!(" | VIctory{build} {rates} {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
+        let text = format!("{build} | {rates} {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -11656,7 +11656,7 @@ impl Meter {
 }
 
 /// The name the window's caption starts with.
-const CAPTION: &str = "VIctory-subband";
+const CAPTION: &str = "VIsta";
 
 static TITLE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 

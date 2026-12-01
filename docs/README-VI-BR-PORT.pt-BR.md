@@ -1,6 +1,6 @@
 # VI-BR-PORT: a versão para placas de 8 GB
 
-[English](README.md) | **Português**
+[English](README-VI-BR-PORT.md) | **Português**
 
 ## Como usar
 
@@ -62,7 +62,7 @@ Dois jeitos de jogar agora, na mesma placa de 8 GB:
   2560x1440 na saída): cerca de 18 a 19 fps com imagem bem mais nítida, mas a queda do jogo
   da issue 31 veio em 3 de 8 rodadas no barco com DLSS, então é opção, não o padrão.
 
-Medido na noite de 28/11 em [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Medido na noite de 28/11 em [docs/BENCHMARKS.md](BENCHMARKS.md).
 
 ### Estado por área
 
@@ -102,17 +102,17 @@ ocupada) e a thread da camada que prepara as submissões (31 a 34 ms de trabalho
 quadro).
 
 O que cada mudança deste fork mediu, antes e depois, com o commit de cada uma:
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+[docs/BENCHMARKS.md](BENCHMARKS.md).
 
 O fps ao longo de uma rodada inteira, das linhas de quadro do próprio log (a faixa azul é a
 caminhada por script; são rodadas de 26/11):
 
-![fps na prisão, main](docs/img/fps-prisao-main.svg)
+![fps na prisão, main](img/fps-prisao-main.svg)
 
-![fps na prisão com VICTORY_ASYNC_SUBMIT=1](docs/img/fps-prisao-async.svg)
+![fps na prisão com VICTORY_ASYNC_SUBMIT=1](img/fps-prisao-async.svg)
 
 Os gráficos são gerados dos logs; este repositório não guarda capturas do jogo
-([docs/asset-policy.md](docs/asset-policy.md)).
+([docs/asset-policy.md](asset-policy.md)).
 
 **Estabilidade:** nenhuma perda da placa com esta configuração nas rodadas de 26 e 27/11
 (mais de cem rodadas de 4 a 12 minutos), e uma queda do próprio jogo, aos quatro minutos
@@ -243,4 +243,4 @@ por quadro), `VICTORY_ASYNC_SUBMIT=1` (25,7 fps contra 25,6), `VICTORY_HEAP_RECH
 
 ## Licença
 
-GPL-3.0-or-later, como o VIctory. Ver [LICENSE](LICENSE).
+GPL-3.0-or-later, como o VIctory. Ver [LICENSE](../LICENSE).
