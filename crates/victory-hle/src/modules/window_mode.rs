@@ -163,6 +163,18 @@ pub fn created(hwnd: HWND) {
     }
 }
 
+/// (VIsta) F11: the other mode, through the setting, so the menu shows it and its hook
+/// restyles the window on the window's thread. For this session: [`set`] does not save it.
+///
+/// [`set`]: victory_core::settings::set
+pub fn toggle() {
+    let now = parse(&victory_core::settings::get(SWITCH).unwrap_or_default());
+    let next = if now == Mode::Borderless { "windowed" } else { "borderless" };
+    if let Err(error) = victory_core::settings::set(SWITCH, next) {
+        tracing::warn!(?error, "F11: the window mode was not changed");
+    }
+}
+
 /// The setting changed (any thread): the window's thread applies it.
 fn changed(value: &str) {
     let hwnd = WINDOW.load(Relaxed) as HWND;

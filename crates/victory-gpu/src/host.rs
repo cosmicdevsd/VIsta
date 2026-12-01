@@ -8129,7 +8129,7 @@ fn logical_processors() -> u32 {
 }
 
 /// The window's title, before the figures.
-const TITLE: &str = "El1xr by Bone/Nevaa (VIctory)";
+const TITLE: &str = "VIsta (El1xr by Bone/Nevaa, VIctory)";
 
 /// Title prefix, including `[<worktree>]` when run from `AnyXboxX-wt\<job>`
 /// or when `VICTORY_TITLE_TAG` is set.
@@ -8151,7 +8151,7 @@ fn window_title() -> &'static str {
                 None
             });
         match tag {
-            Some(t) => format!("El1xr [{t}] by Bone/Nevaa (VIctory)"),
+            Some(t) => format!("VIsta [{t}] (El1xr by Bone/Nevaa, VIctory)"),
             None => TITLE.to_owned(),
         }
     })

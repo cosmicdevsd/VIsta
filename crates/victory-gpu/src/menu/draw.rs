@@ -433,9 +433,9 @@ impl Painter {
         let px = |v: f32| l.px(v);
         let pad = px(28.0);
         // Header: the name, then what this is, on one baseline.
-        let (nw, nh) = t.measure(TITLE, "El1xr");
+        let (nw, nh) = t.measure(TITLE, "VIsta");
         let ty = l.header.y + (l.header.h - nh) / 2;
-        t.draw(&mut bm, TITLE, "El1xr", l.panel.x + pad, ty, TEXT);
+        t.draw(&mut bm, TITLE, "VIsta", l.panel.x + pad, ty, TEXT);
         let sub_y = ty + t.ascent[TITLE] - t.ascent[TAB];
         t.draw(&mut bm, TAB, model.title(), l.panel.x + pad + nw + px(12.0), sub_y, DIM);
         // Expert switch and close, as plain text at the right.
@@ -1049,7 +1049,7 @@ mod tests {
                 cut.push(format!("{w}x{h} hints {device:?} with a toast +{}px", width + toast - (l.list.w - l.px(size::INSET))));
             }
         }
-        let header = t.measure(C_TITLE, "El1xr").0 + l.px(14.0) + t.measure(C_TAB, "Settings").0;
+        let header = t.measure(C_TITLE, "VIsta").0 + l.px(14.0) + t.measure(C_TAB, "Settings").0;
         if l.list.x + header > l.close.x {
             cut.push(format!("{w}x{h} header"));
         }

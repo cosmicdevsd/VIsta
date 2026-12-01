@@ -25,9 +25,9 @@ impl Painter {
         let px = |v: f32| l.px(v);
         let x0 = l.list.x;
         // Header: the name and what this is on one baseline; close at the right.
-        let (nw, nh) = t.measure(C_TITLE, "El1xr");
+        let (nw, nh) = t.measure(C_TITLE, "VIsta");
         let ty = l.header.y + (l.header.h - nh) / 2;
-        t.draw(&mut bm, C_TITLE, "El1xr", x0, ty, LABEL);
+        t.draw(&mut bm, C_TITLE, "VIsta", x0, ty, LABEL);
         t.draw(
             &mut bm,
             C_TAB,

@@ -14,7 +14,10 @@ use super::{
 const SONY: u16 = 0x054C;
 /// DualSense, DualSense Edge.
 #[cfg(windows)]
-const PRODUCTS: [u16; 2] = [0x0CE6, 0x0DF2];
+const PRODUCTS: [u16; 5] = [0x0CE6, 0x0DF2, 0x05C4, 0x09CC, 0x0BA0];
+/// (VIsta) Of [`PRODUCTS`], the DualShock 4s (both models, the wireless
+/// adapter): the same button bytes as a DualSense, other offsets.
+const DUALSHOCK4: [u16; 3] = [0x05C4, 0x09CC, 0x0BA0];
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
 /// eighths, 8 and above centred.
@@ -52,13 +55,17 @@ const BUTTONS: [(usize, u8, u32); 11] = [
 /// `bluetooth`: the pad is connected over Bluetooth, where the full report
 /// is 0x31 (one byte further in) and 0x01 is the short report the pad sends
 /// before it was asked for the full one.
-pub(super) fn parse(report: &[u8], bluetooth: bool) -> Option<PadState> {
+/// `ds4`: a DualShock 4 (USB and short report 0x01 with the triggers after
+/// the buttons, Bluetooth full report 0x11 two bytes further in).
+pub(super) fn parse(report: &[u8], bluetooth: bool, ds4: bool) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
-    let (sticks, triggers, buttons) = match (report.first()?, bluetooth) {
-        (0x01, false) => (1, 5, 8),
-        (0x31, true) => (2, 6, 9),
-        (0x01, true) => (1, 8, 5),
+    let (sticks, triggers, buttons) = match (report.first()?, bluetooth, ds4) {
+        (0x01, false, false) => (1, 5, 8),
+        (0x31, true, false) => (2, 6, 9),
+        (0x01, true, false) => (1, 8, 5),
+        (0x01, _, true) => (1, 8, 5),
+        (0x11, true, true) => (3, 10, 7),
         _ => return None,
     };
     if report.len() < sticks + 4 || report.len() < triggers + 2 || report.len() < buttons + 3 {
@@ -173,7 +180,7 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::{PRODUCTS, PadState, SONY, mac, parse};
+    use super::{DUALSHOCK4, PRODUCTS, PadState, SONY, mac, parse};
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -231,6 +238,8 @@ mod host {
     struct Reports {
         input: Vec<u8>,
         feature: Vec<u8>,
+        /// (VIsta) A DualShock 4.
+        ds4: bool,
     }
 
     impl Reports {
@@ -253,6 +262,7 @@ mod host {
             Some(Self {
                 input: vec![0; usize::from(caps.InputReportByteLength)],
                 feature: vec![0; usize::from(caps.FeatureReportByteLength)],
+                ds4: false,
             })
         }
     }
@@ -268,10 +278,12 @@ mod host {
     }
 
     /// Asks for the calibration report: it switches a pad on Bluetooth to
-    /// full reports (0x31), again after it reconnected; over USB it changes
-    /// nothing. `false` when the pad did not answer.
-    fn full_reports(handle: HANDLE, buffer: &mut [u8]) -> bool {
-        feature(handle, 0x05, buffer)
+    /// full reports (0x31; 0x11 on a DualShock 4, whose calibration report
+    /// is 0x02), again after it reconnected; over USB it changes nothing.
+    /// `false` when the pad did not answer.
+    fn full_reports(handle: HANDLE, reports: &mut Reports) -> bool {
+        let id = if reports.ds4 { 0x02 } else { 0x05 };
+        feature(handle, id, &mut reports.feature)
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -310,13 +322,14 @@ mod host {
             let bluetooth = lower.contains("{00001124-");
             // A paired pad that is switched off can still be listed over
             // Bluetooth: it does not answer.
-            if !full_reports(handle, &mut reports.feature) {
+            if !full_reports(handle, &mut reports) {
                 tracing::debug!(path = %lower, "DualSense listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
             }
-            let mac = if feature(handle, 0x09, &mut reports.feature) {
+            // A DualShock 4's pairing report is another one: no twin check.
+            let mac = if !reports.ds4 && feature(handle, 0x09, &mut reports.feature) {
                 mac(&reports.feature)
             } else {
                 None
@@ -411,7 +424,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 set(None);
-                if !full_reports(handle, &mut reports.feature) {
+                if !full_reports(handle, &mut reports) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
                     unsafe {
@@ -421,7 +434,7 @@ mod host {
                     break 'pad "not answering";
                 }
             }
-            if let Some(state) = parse(&reports.input[..got as usize], bluetooth) {
+            if let Some(state) = parse(&reports.input[..got as usize], bluetooth, reports.ds4) {
                 set(Some(state));
             }
         };
@@ -464,7 +477,8 @@ mod host {
         let ours = unsafe { HidD_GetAttributes(handle, &mut attributes) }
             && attributes.VendorID == SONY
             && PRODUCTS.contains(&attributes.ProductID);
-        if ours && let Some(reports) = Reports::for_device(handle) {
+        if ours && let Some(mut reports) = Reports::for_device(handle) {
+            reports.ds4 = DUALSHOCK4.contains(&attributes.ProductID);
             return Some((handle, reports));
         }
         // SAFETY: just opened.
@@ -629,7 +643,7 @@ mod tests {
         report[5] = 255; // L2
         report[8] = 0x20 | 2; // cross, D-pad right
         report[9] = 0x20 | 0x01; // options, L1
-        let pad = parse(&report, false).unwrap();
+        let pad = parse(&report, false, false).unwrap();
         assert_eq!(pad.buttons, A | RIGHT | MENU | LEFT_SHOULDER);
         assert_eq!(
             (pad.left_x, pad.left_y, pad.left_trigger),
@@ -645,14 +659,14 @@ mod tests {
         report[2..6].copy_from_slice(&[128, 0, 255, 128]); // left up, right right
         report[7] = 255; // R2
         report[9] = 0x80 | 8; // triangle, D-pad centred
-        let pad = parse(&report, true).unwrap();
+        let pad = parse(&report, true, false).unwrap();
         assert_eq!(pad.buttons, Y);
         assert_eq!(
             (pad.left_y, pad.right_x, pad.right_trigger),
             (1.0, 1.0, 1.0)
         );
         // the same bytes over USB are not a pad report
-        assert_eq!(parse(&report, false), None);
+        assert_eq!(parse(&report, false, false), None);
     }
 
     #[test]
@@ -663,8 +677,44 @@ mod tests {
         report[5] = 0x40 | 4; // circle, D-pad down
         report[7] = 0x02; // touchpad click
         report[8] = 128; // L2 halfway
-        let pad = parse(&report, true).unwrap();
+        let pad = parse(&report, true, false).unwrap();
         assert_eq!(pad.buttons, B | DOWN | VIEW);
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
+    }
+
+    /// (VIsta) DualShock 4 over USB: buttons at 5, triggers after them at 8.
+    #[test]
+    fn a_dualshock4_usb_report_reads_as_a_pad() {
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[1..5].copy_from_slice(&[128, 0, 128, 128]); // left stick up
+        report[5] = 0x20 | 1; // cross, D-pad up-right
+        report[6] = 0x20 | 0x02; // options, R1
+        report[9] = 255; // R2
+        let pad = parse(&report, false, true).unwrap();
+        assert_eq!(pad.buttons, A | UP | RIGHT | MENU | RIGHT_SHOULDER);
+        assert_eq!((pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 1.0, 0.0));
+        // read as a DualSense, the same bytes are another pad
+        assert_ne!(parse(&report, false, false), Some(pad));
+    }
+
+    /// (VIsta) DualShock 4 over Bluetooth, full report 0x11: two bytes further in.
+    #[test]
+    fn a_dualshock4_bluetooth_report_reads_two_bytes_further_in() {
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[1..5].copy_from_slice(&[255, 128, 0, 128]);
+        usb[5] = 0x80 | 8; // triangle
+        usb[6] = 0x10; // share
+        usb[8] = 200;
+        let mut bt = [0u8; 78];
+        bt[0] = 0x11;
+        bt[3..66].copy_from_slice(&usb[1..64]);
+        let (a, b) = (parse(&usb, false, true).unwrap(), parse(&bt, true, true).unwrap());
+        assert_eq!(a, b);
+        assert_eq!(a.buttons, Y | VIEW);
+        // 0x31 is a DualSense's
+        bt[0] = 0x31;
+        assert_eq!(parse(&bt, true, true), None);
     }
 }

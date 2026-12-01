@@ -240,6 +240,16 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // (VIsta) F11, a first press and not its repeats: borderless and back
+    // (`VICTORY_F11_FULLSCREEN=0` leaves the key to the title).
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && wparam == 0x7A
+        && lparam & (1 << 30) == 0
+        && std::env::var_os("VICTORY_F11_FULLSCREEN").is_none_or(|v| v != "0")
+    {
+        super::window_mode::toggle();
+        return 0;
+    }
     if let Some(result) = super::window_mode::message(hwnd, message, wparam, lparam) {
         return result;
     }
