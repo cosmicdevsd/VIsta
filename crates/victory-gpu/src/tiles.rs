@@ -452,7 +452,10 @@ impl Tiled {
                 reuse_full::mapped(rest & !self.without_locked(&given, rest));
             }
         }
-        let missing = self.without_locked(&given, named) != 0;
+        // (VIsta) Levels the permanent cap keeps out are not missing: they never get memory,
+        // and counting them would upload the texture again on every pass with room.
+        let wanted = shrink::allowed(&self.standard, named, shrink::permanent()) | (named & card);
+        let missing = self.without_locked(&given, wanted) != 0;
         (changed, missing)
     }
 

@@ -87,18 +87,52 @@ fn judge(percent_now: impl FnOnce() -> Option<(u64, u64)>) -> u32 {
     cap
 }
 
-/// The level cap now (0: none), judged by the card's budget.
-pub(crate) fn cap() -> u32 {
+/// (VIsta) `VICTORY_TEXTURE_MAX_TILES=<tiles>` (restart; 0 or unset: none; needs
+/// `VICTORY_LEVELS_ON_DEMAND=1`): a cap held from the first frame, not only near the line.
+/// Levels of more tiles (64 KiB) never get the card's memory, so the texture is shown from
+/// its next smaller level: actively downscaled. 64 keeps every level up to 4 MiB (a
+/// 2048x2048 level of one byte a texel, a 4096x4096 one of half a byte goes) and drops the
+/// 4096x4096 tops of the title's largest textures, which a 10 GB card cannot hold at
+/// Series X with the rest. The cap near the line ([`cap_for`]) still shrinks further.
+pub(crate) fn permanent() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let levels_on_demand = std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1");
+        let most = std::env::var("VICTORY_TEXTURE_MAX_TILES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if levels_on_demand && most != 0 {
+            tracing::info!(most_tiles = most, "texture max: levels larger than this never get card memory (VICTORY_TEXTURE_MAX_TILES)");
+            most
+        } else {
+            0
+        }
+    })
+}
+
+/// The smaller of two caps, 0 meaning none.
+pub(crate) fn tighter(a: u32, b: u32) -> u32 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (a, b) => a.min(b),
+    }
+}
+
+/// The cap near the line now (0: none), judged by the card's budget.
+fn reactive() -> u32 {
     if !on() {
         return 0;
     }
     judge(crate::resource::room_percent_now)
 }
 
+/// The level cap now (0: none): the one near the line and the permanent one, the smaller.
+pub(crate) fn cap() -> u32 {
+    tighter(reactive(), permanent())
+}
+
 /// Whether a texture the full card refuses is made anyway (its levels then get memory up to
 /// the cap): shrunk to a quarter and the card under [`HARD`] percent.
 pub(crate) fn lets_new() -> bool {
-    cap() == QUARTER && PERCENT.load(Relaxed) < HARD && {
+    reactive() == QUARTER && PERCENT.load(Relaxed) < HARD && {
         LET.fetch_add(1, Relaxed);
         true
     }
@@ -109,9 +143,10 @@ pub(crate) fn under_hard() -> bool {
     PERCENT.load(Relaxed) < HARD
 }
 
-/// Whether the levels left waiting may be uploaded again (nothing shrunk now).
+/// Whether the levels left waiting may be uploaded again (nothing shrunk near the line now;
+/// the permanent cap keeps its levels out for good, see [`permanent`]).
 pub(crate) fn grown() -> bool {
-    cap() == 0
+    reactive() == 0
 }
 
 /// New textures let through while the card was full; levels kept from their tiles.
@@ -165,6 +200,19 @@ mod tests {
         assert_eq!(cap_for(86, 93, HALF), HALF);
         assert_eq!(cap_for(84, 93, HALF), 0);
         assert_eq!(cap_for(100, 93, 0), QUARTER);
+    }
+
+    #[test]
+    fn the_tighter_cap_wins_and_none_is_no_cap() {
+        assert_eq!(tighter(0, 0), 0);
+        assert_eq!(tighter(0, 64), 64);
+        assert_eq!(tighter(HALF, 0), HALF);
+        assert_eq!(tighter(HALF, 64), HALF);
+        assert_eq!(tighter(QUARTER, HALF), QUARTER);
+        // A permanent cap of 64 tiles drops a 4096x4096 level of one byte a texel (256 tiles)
+        // and keeps 2048x2048 (64) and below.
+        let standard = [256, 64, 16, 4, 1];
+        assert_eq!(allowed(&standard, 0xff, tighter(0, 64)), 0b1111_1110);
     }
 
     #[test]

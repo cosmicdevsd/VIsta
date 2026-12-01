@@ -52,7 +52,8 @@ fn literals(dirs: &[&str]) -> BTreeSet<String> {
 /// The launcher's tuned set: `(name, value)`.
 fn launcher_tuned() -> Vec<(String, String)> {
     let text =
-        std::fs::read_to_string(victory_root().join("../../tools/lancer_victory.ps1")).unwrap();
+        // (VIsta) The engine is the repository's root; El1xr's script is kept in `el1xr/`.
+        std::fs::read_to_string(victory_root().join("el1xr/lancer_victory.ps1")).unwrap();
     let table = &text[text.find("$tuned = [ordered]@{").unwrap()
         ..text.find("foreach ($name in $tuned.Keys)").unwrap()];
     table

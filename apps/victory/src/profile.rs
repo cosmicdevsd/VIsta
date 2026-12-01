@@ -103,6 +103,14 @@ fn memory_mb() -> (Option<u64>, Option<u64>) {
 ///   more, El1xr's value stands.
 pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     let mut out = vec![("VICTORY_FAULT_UNLOCKED".to_owned(), "1".to_owned())];
+    // Textures actively downscaled for a 10 GB card (with El1xr's levels on demand):
+    // no level of more than 64 tiles (4 MiB) on the card from the first frame
+    // (`VICTORY_TEXTURE_MAX_TILES`, VIsta's), and El1xr's shrink near the line on top
+    // (`VICTORY_TEXTURE_SHRINK`, from VIctory-NVIDIA-8GB). The run of 1 December at Series X
+    // with DLSS Quality still refused new textures 96 times (7,972 MB in use and 1,186 MB
+    // kept for render targets against a line of 8,474), 19,547 of them waiting.
+    out.push(("VICTORY_TEXTURE_MAX_TILES".to_owned(), "64".to_owned()));
+    out.push(("VICTORY_TEXTURE_SHRINK".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
@@ -336,6 +344,9 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["8"]);
         assert_eq!(value(&all, "VICTORY_FAULT_UNLOCKED"), ["1"]);
         assert_eq!(value(&all, "VICTORY_GUARD_4K"), ["1"], "fault unlocked needs the 4 KiB guards");
+        assert_eq!(value(&all, "VICTORY_TEXTURE_MAX_TILES"), ["64"]);
+        assert_eq!(value(&all, "VICTORY_TEXTURE_SHRINK"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_LEVELS_ON_DEMAND"), ["1"], "both texture caps need levels on demand");
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
