@@ -46,6 +46,7 @@ So:
 | Write faults beside a closing guard walk (`VICTORY_FAULT_UNLOCKED=1`, which El1xr has but leaves off) | trustno1-coder/VIctory-NVIDIA, carried by VIctory-Neo | profile | Neo: the title's fault time 17 to 3 ms a frame |
 | Copy-loop helper threads at half the logical processors (`VICTORY_WIDE_THREADS`: 8 on a 5800X, El1xr's 16 is half its 9950X3D) | measured reasoning from El1xr's and Neo's notes | profile | not measured here yet |
 | AMD's FSR 3 DLLs looked for in `%LOCALAPPDATA%/VIsta/fsr`, a folder runner rebuilds keep | VIsta | profile | |
+| **Series S system**: a 1920x1080 output (the title's FidelityFX takes no more: ScarlettPort #635) and the ray-tracing skinning passes left out (`VICTORY_SKIP_RT_SKIN=1`), on `--console series-s` or `VICTORY_CONSOLE=series-s` | VIsta, from ScarlettPort's measurements | profile | ScarlettPort, Series S on an RTX 3060: about 60 % more frames from the skip; not measured here yet |
 
 ## Next, in order
 

@@ -109,10 +109,38 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     out
 }
 
+/// VIsta's Series S system, over El1xr's set (which is its Series X path):
+/// - `VICTORY_RESOLUTION=1920x1080`: on Series S the title upscales with its
+///   own FidelityFX, which takes no output past 1920x1080 (a larger one
+///   crashed the title at launch: ScarlettPort #635). A resolution chosen in
+///   the menu (the settings file) still wins.
+/// - `VICTORY_SKIP_RT_SKIN=1`: the ray-tracing skinning passes left out (they
+///   pose every animated mesh once more for structures nothing reads with
+///   ray tracing off). ScarlettPort, Series S on an RTX 3060: about 60 % more
+///   frames. El1xr keeps them at Series X, where leaving them out hung the
+///   GPU at world entry; `VICTORY_SKIP_RT_SKIN=0` puts them back.
+pub(crate) fn series_s() -> Vec<(String, String)> {
+    vec![
+        ("VICTORY_RESOLUTION".to_owned(), "1920x1080".to_owned()),
+        ("VICTORY_SKIP_RT_SKIN".to_owned(), "1".to_owned()),
+    ]
+}
+
+/// Whether this run is a Series S's: `--console series-s` (or `=series-s`),
+/// or `VICTORY_CONSOLE=series-s`, which wins over the flag as the engine's
+/// own choice of console does.
+fn console_is_series_s(args: &[String], env: Option<&str>) -> bool {
+    match env {
+        Some("series-s") => true,
+        Some("series-x") => false,
+        _ => args.windows(2).any(|w| w[0] == "--console" && w[1] == "series-s") || args.iter().any(|a| a == "--console=series-s"),
+    }
+}
+
 /// Every switch of the profile, one value each: the script's order (a
 /// later one wins), then VIsta's; and the low-memory reason when that set
 /// is in.
-pub(crate) fn settings(low: Option<&str>, logical: usize) -> (Vec<(String, String)>, Option<String>) {
+pub(crate) fn settings(low: Option<&str>, logical: usize, series_s_run: bool) -> (Vec<(String, String)>, Option<String>) {
     let mut all: Vec<(String, String)> = ALWAYS.iter().map(|&(k, v)| (k.into(), v.into())).collect();
     all.extend(table("tuned"));
     let why = low.map(str::to_owned);
@@ -120,6 +148,9 @@ pub(crate) fn settings(low: Option<&str>, logical: usize) -> (Vec<(String, Strin
         all.extend(table("lowMemory"));
     }
     all.extend(vista(logical));
+    if series_s_run {
+        all.extend(series_s());
+    }
     let mut out: Vec<(String, String)> = Vec::with_capacity(all.len());
     for (k, v) in all {
         match out.iter_mut().find(|(have, _)| *have == k) {
@@ -143,7 +174,9 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
     let setting = std::env::var("VICTORY_LOW_MEMORY").ok();
     let reason = low_memory(setting.as_deref(), ram, commit);
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let (mut all, why) = settings(reason.as_deref(), logical);
+    let args: Vec<String> = std::env::args().collect();
+    let series_s_run = console_is_series_s(&args, std::env::var("VICTORY_CONSOLE").ok().as_deref());
+    let (mut all, why) = settings(reason.as_deref(), logical, series_s_run);
     if let Some(dir) = fsr_dir(std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)) {
         all.push(("VICTORY_FSR_FG_DIR".into(), dir.display().to_string()));
     }
@@ -232,11 +265,33 @@ mod tests {
 
     #[test]
     fn the_profile_always_has_the_oceans_readback() {
-        let (all, why) = settings(None, 16);
+        let (all, why) = settings(None, 16, false);
         assert!(all.iter().any(|(k, v)| k == "VICTORY_OCEAN_READBACK" && v == "1"));
         assert!(why.is_none() && !all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
-        let (all, why) = settings(Some("RAM"), 16);
+        let (all, why) = settings(Some("RAM"), 16, false);
         assert!(why.is_some() && all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
+    }
+
+    #[test]
+    fn series_s_gets_its_own_system() {
+        let value = |all: &[(String, String)], k: &str| all.iter().find(|(have, _)| have == k).map(|(_, v)| v.clone());
+        let (s, _) = settings(Some("RAM"), 16, true);
+        assert_eq!(value(&s, "VICTORY_RESOLUTION").as_deref(), Some("1920x1080"));
+        assert_eq!(value(&s, "VICTORY_SKIP_RT_SKIN").as_deref(), Some("1"));
+        let (x, _) = settings(Some("RAM"), 16, false);
+        assert_eq!(value(&x, "VICTORY_RESOLUTION"), None, "Series X keeps the monitor's size");
+        assert_eq!(value(&x, "VICTORY_SKIP_RT_SKIN"), None, "Series X keeps the skinning (a GPU hang without it)");
+    }
+
+    #[test]
+    fn which_console_a_run_is() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(console_is_series_s(&a(&["victory", "run", "g.exe", "--execute", "--console", "series-s"]), None));
+        assert!(console_is_series_s(&a(&["victory", "run", "g.exe", "--console=series-s"]), None));
+        assert!(!console_is_series_s(&a(&["victory", "run", "g.exe", "--console", "series-x"]), None));
+        assert!(!console_is_series_s(&a(&["victory", "warm", "D:/game"]), None));
+        assert!(console_is_series_s(&a(&["victory", "run", "g.exe", "--console", "series-x"]), Some("series-s")));
+        assert!(!console_is_series_s(&a(&["victory", "run", "g.exe", "--console", "series-s"]), Some("series-x")));
     }
 
     #[test]
@@ -254,13 +309,13 @@ mod tests {
     #[test]
     fn vistas_switches_win_over_el1xrs_and_each_is_set_once() {
         let value = |all: &[(String, String)], k: &str| all.iter().filter(|(have, _)| have == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
-        let (all, _) = settings(Some("RAM"), 16);
+        let (all, _) = settings(Some("RAM"), 16, false);
         // El1xr's set has 16; a 5800X (16 logical processors) gets 8, once.
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["8"]);
         assert_eq!(value(&all, "VICTORY_FAULT_UNLOCKED"), ["1"]);
         assert_eq!(value(&all, "VICTORY_GUARD_4K"), ["1"], "fault unlocked needs the 4 KiB guards");
         // Its own test PC (32) keeps El1xr's value.
-        let (all, _) = settings(None, 32);
+        let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS").len(), 1);
     }
