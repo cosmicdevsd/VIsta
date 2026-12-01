@@ -15,6 +15,8 @@ work. That thread is the limit everywhere it is measured:
 |---|---|---|---|
 | VIctory-subband (our VI-BR base) | 3080, 5800X, 32 GB | 9 to 16 fps, Series S | preparing 50 to 85 ms a frame; the card works 2 ms |
 | Mandy (Leonida continued) | 4060 Ti 16 GB, Ryzen 5 7600X, 32 GB | 16 to 18 fps, Series X | the card ~56 ms and the handing thread ~56 ms |
+| AnyXboxX (El1xr's parent) | 4070 SUPER, i7-13700KF | about 24 fps median, Series X at 1080p (the game renders 1280x720 inside); 30 in scenes up to ~4,000 draws | the copy loop ("unified memory emulation" in progress) |
+| ScarlettPort (rebased on VIctory-NVIDIA) | RTX 3060 12 GB, Ryzen 5 5600X, 32 GB | 16 to 17 standing, 11 to 13 walking, Series S; 29 to 32 shown with FSR 3 | one thread preparing the frame |
 | El1xr | 5090, 9950X3D, 64 GB | about 24 fps, 1440p | preparing 15.7 to 21.2 ms; the game's own passes 22.8 ms |
 | Foxhound | 4070 SUPER | 16 to 21 fps in heavy scenes | one thread copying changed buffers, 17 to 25 ms at 8,000 draws |
 | Kelvaroq | 5080 | ~10 fps prologue at 4K (public build) | the copy loop: ~140 ms an open-world frame where the card needs 22 ms |
@@ -47,22 +49,39 @@ So:
 
 ## Next, in order
 
-1. **Measure El1xr's base here** at Series X with frame generation off, then on (FSR 3).
-2. ~~Indexed heap buffer spans~~ (Mandy, `LEONIDA_INDEX_HEAP_SPANS`): not needed. El1xr's
+1. **Measure El1xr's base here** at Series X with frame generation off, then on (FSR 3: AMD's
+   signed DLLs from FidelityFX SDK 2.1.0 are in `%LOCALAPPDATA%/VIsta/fsr`, signatures checked).
+   Then, if the card limits at Series X, AnyXboxX's choice: a 1920x1080 output, which has the
+   game render 1280x720 inside (the menu's resolution, `VICTORY_RESOLUTION`).
+2. **Lazy readback** (AnyXboxX `VICTORY_LAZY_BACK`, from JMAN730/victory PR 802 and
+   fever308): what the card wrote is copied back into a title page only when the CPU touches
+   it, and unread page versions are kept on the device. The copy loop's other half (8 to 10 ms
+   a frame of copying back in the VI-BR logs here). About 1,450 lines over the guards, the
+   relay, `inplace` and file I/O, opt-in even there; El1xr reworked the same code, so it is a
+   port with its own tests, made after a baseline run.
+3. ~~Indexed heap buffer spans~~ (Mandy, `LEONIDA_INDEX_HEAP_SPANS`): not needed. El1xr's
    heap pass already looks only at changed slots (`VICTORY_HEAP_PASS_DIRTY`), spreads and caps
    its safety net and runs on 4 threads.
-3. **The game's dynamic resolution floor** (Mandy, `LEONIDA_RENDER_SCALE_MIN`): the card's
+4. **The game's dynamic resolution floor** (Mandy, `LEONIDA_RENDER_SCALE_MIN`): the card's
    share down where the card limits.
-4. **CPU fixes from VIctory-NVIDIA and VIctory-Neo**: write faults beside the walk and the
+5. **CPU fixes from VIctory-NVIDIA and VIctory-Neo**: write faults beside the walk and the
    helper threads by the processor count are in (above). Neo's list-thread items do not
    apply: El1xr does not record lists on threads of its own (no thin lists).
-5. **The copy loop**: game memory the card reads in place, or copied far less (the work
+6. **The copy loop**: game memory the card reads in place, or copied far less (the work
    Kelvaroq describes). Large; the way to 30 rendered fps.
-6. **Stand-in pipelines** while the real one builds (XSEmu Core, `pso_async.rs`), so draws
+7. **Stand-in pipelines** while the real one builds (XSEmu Core, `pso_async.rs`), so draws
    are not dropped in new places.
-7. **Lua mods and a trainer menu** (Mandy), for the mods to come.
+8. **Lua mods and a trainer menu** (Mandy), for the mods to come.
 
 ## Looked at, not taken yet
+
+- **ScarlettPort** (ZigZagBoi1/ScarlettPort, GPL-3.0 engine): its 60 % gain on Series S is
+  leaving out the ray-tracing skinning passes. El1xr keeps them on at Series X on purpose
+  (left out, a GPU hang at world entry); `VICTORY_SKIP_RT_SKIN=1` is there for Series S. Its
+  upscaler buffer in card memory (55 to 70 ms to 0.1 ms a frame) was its pre-rebase engine's;
+  El1xr's line keeps title buffers of 1 MiB to 1,024 MB in card memory already.
+- **AnyXboxX** (LooperSalty/AnyXboxX): El1xr's parent, last changed 28 November; El1xr has
+  moved past it except for lazy readback (above).
 
 - **XSEmu Core** (zortos293/XSEmu): now VIctory-NVIDIA with XSEmu's work on top; its fix of a
   freeze about 80 s into a run is in its Core. Checked against El1xr when it matters.
