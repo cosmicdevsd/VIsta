@@ -143,7 +143,10 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
     let setting = std::env::var("VICTORY_LOW_MEMORY").ok();
     let reason = low_memory(setting.as_deref(), ram, commit);
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let (all, why) = settings(reason.as_deref(), logical);
+    let (mut all, why) = settings(reason.as_deref(), logical);
+    if let Some(dir) = fsr_dir(std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)) {
+        all.push(("VICTORY_FSR_FG_DIR".into(), dir.display().to_string()));
+    }
     let mut set = 0;
     for (k, v) in all {
         if std::env::var_os(&k).is_none() {
@@ -159,6 +162,18 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
         unsafe { std::env::set_var("VICTORY_LOW_MEMORY_PROFILE", why) };
     }
     Some((set, why))
+}
+
+/// AMD's signed FSR 3 frame generation DLLs (never in this repository) in
+/// `%LOCALAPPDATA%/VIsta/fsr`, a folder no rebuild of the runner touches:
+/// that folder when the loader is there, for `VICTORY_FSR_FG_DIR` (frame
+/// generation itself is turned on in the menu, `VICTORY_FRAME_GEN=fsr`).
+pub(crate) fn fsr_dir(local_app_data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let dir = local_app_data?.join("VIsta").join("fsr");
+    ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_dx12.dll"]
+        .iter()
+        .any(|n| dir.join(n).is_file())
+        .then_some(dir)
 }
 
 /// A `run` under a front end that names the data folder (XSEmu does) and
@@ -222,6 +237,18 @@ mod tests {
         assert!(why.is_none() && !all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
         let (all, why) = settings(Some("RAM"), 16);
         assert!(why.is_some() && all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
+    }
+
+    #[test]
+    fn the_fsr_folder_only_when_amds_loader_is_there() {
+        let root = std::env::temp_dir().join(format!("vista-fsr-{}", std::process::id()));
+        let dir = root.join("VIsta").join("fsr");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(fsr_dir(Some(root.clone())), None, "an empty folder");
+        std::fs::write(dir.join("amd_fidelityfx_loader_dx12.dll"), b"MZ").unwrap();
+        assert_eq!(fsr_dir(Some(root.clone())), Some(dir));
+        assert_eq!(fsr_dir(None), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
