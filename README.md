@@ -28,8 +28,10 @@ itself (and its low-memory set under 48 GB of RAM); your choices in the in-game 
 - **In game:** F9 the settings menu, F10 the overlay, F8 the trainer, **F11 borderless
   fullscreen**.
 - **Controllers:** Xbox pads, and DualSense / DualShock 4 without Steam Input or DS4Windows.
-- **Frame generation on an RTX 30:** FSR 3 (`VICTORY_FRAME_GEN=fsr` in the menu; AMD's signed
-  DLLs in `VICTORY_FSR_FG_DIR`).
+- **Frame generation on an RTX 30:** FSR 3. Put AMD's signed `amd_fidelityfx_loader_dx12.dll`
+  and `amd_fidelityfx_framegeneration_dx12.dll` (FidelityFX SDK 2.1.0,
+  `Kits/FidelityFX/signedbin`) in `%LOCALAPPDATA%\VIsta\fsr`, then turn frame generation on
+  in the F9 menu (`VICTORY_FRAME_GEN=fsr`). DLSS frame generation needs an RTX 40 or 50.
 - **Logs:** each run writes `data\logs\run-<time>.log` in the runner's XSEmu folder.
 - **Low RAM:** on a 32 GB PC close background apps first (`scripts\lean-windows.ps1`) and give
   the paging file a fixed size on an SSD.

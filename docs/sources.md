@@ -41,17 +41,21 @@ So:
 | Run log files | VIctory-subband | `crates/victory-core/src/logging.rs` | |
 | DualShock 4 on El1xr's HID reader | VIctory-subband | `gameinput/dualsense.rs` | |
 | F11 borderless toggle, through El1xr's live window mode | VIctory-subband (idea) | `lifecycle.rs`, `window_mode.rs` | |
+| Write faults beside a closing guard walk (`VICTORY_FAULT_UNLOCKED=1`, which El1xr has but leaves off) | trustno1-coder/VIctory-NVIDIA, carried by VIctory-Neo | profile | Neo: the title's fault time 17 to 3 ms a frame |
+| Copy-loop helper threads at half the logical processors (`VICTORY_WIDE_THREADS`: 8 on a 5800X, El1xr's 16 is half its 9950X3D) | measured reasoning from El1xr's and Neo's notes | profile | not measured here yet |
+| AMD's FSR 3 DLLs looked for in `%LOCALAPPDATA%/VIsta/fsr`, a folder runner rebuilds keep | VIsta | profile | |
 
 ## Next, in order
 
 1. **Measure El1xr's base here** at Series X with frame generation off, then on (FSR 3).
-2. **Indexed heap buffer spans** (Mandy, `LEONIDA_INDEX_HEAP_SPANS`): 1.6 ms off the median
-   frame on an RTX 4060 Ti, about 5 ms walking on an RX 6800.
+2. ~~Indexed heap buffer spans~~ (Mandy, `LEONIDA_INDEX_HEAP_SPANS`): not needed. El1xr's
+   heap pass already looks only at changed slots (`VICTORY_HEAP_PASS_DIRTY`), spreads and caps
+   its safety net and runs on 4 threads.
 3. **The game's dynamic resolution floor** (Mandy, `LEONIDA_RENDER_SCALE_MIN`): the card's
    share down where the card limits.
-4. **CPU fixes from VIctory-NVIDIA and VIctory-Neo** where El1xr lacks them: write faults
-   that ask about one page (`VICTORY_FAULT_UNLOCKED`), a release queue per list thread, list
-   threads by the processor count. Each checked against what El1xr already does.
+4. **CPU fixes from VIctory-NVIDIA and VIctory-Neo**: write faults beside the walk and the
+   helper threads by the processor count are in (above). Neo's list-thread items do not
+   apply: El1xr does not record lists on threads of its own (no thin lists).
 5. **The copy loop**: game memory the card reads in place, or copied far less (the work
    Kelvaroq describes). Large; the way to 30 rendered fps.
 6. **Stand-in pipelines** while the real one builds (XSEmu Core, `pso_async.rs`), so draws
