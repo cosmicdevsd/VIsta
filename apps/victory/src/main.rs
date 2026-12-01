@@ -12,6 +12,7 @@ mod run;
 mod shader;
 mod translate;
 mod discord;
+mod profile;
 
 /// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
 /// builds, where `victory-gpu`'s allocator does the counting. With the `mimalloc` feature the
@@ -249,6 +250,12 @@ fn main() -> Result<()> {
     // The user's settings file (`VICTORY_SETTINGS_FILE`), into the environment before any
     // thread starts or reads it; nothing without a file.
     let settings = victory_core::settings::init();
+    // (VIsta) El1xr's launch script's switches where nothing set them: XSEmu
+    // starts this program with its paths alone. The settings file above wins.
+    // SAFETY: still one thread; nothing has read the switches yet.
+    let profile = unsafe { profile::apply() };
+    // SAFETY: as above.
+    unsafe { profile::log_file_for_run() };
     // (El1xr) `VICTORY_RESOLUTION` / `VICTORY_UPSCALE_QUALITY`: the output size and upscaler
     // quality as the switches that do them, into the environment too; nothing without them.
     // The file's values (also when the launcher copied them) give way to the plan.
@@ -261,7 +268,15 @@ fn main() -> Result<()> {
         discord::start();
     }
     victory_core::logging::init("info");
-    tracing::info!("El1xr {EL1XR_VERSION}");
+    tracing::info!("VIsta, on El1xr {EL1XR_VERSION}");
+    match &profile {
+        Some((n, why)) => tracing::info!(
+            switches = n,
+            low_memory = why.as_deref().unwrap_or("off"),
+            "VIsta's built-in profile (El1xr's launch script's set) where nothing set them; VICTORY_BUILTIN_PROFILE=0 turns it off"
+        ),
+        None => tracing::info!("VIsta's built-in profile off (VICTORY_BUILTIN_PROFILE=0)"),
+    }
     for line in settings.lines().into_iter().chain(render_plan.lines()) {
         tracing::info!("{line}");
     }

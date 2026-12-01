@@ -31,6 +31,23 @@ pub fn init(default_level: &str) {
     let (filter, handle) = reload::Layer::new(filter);
     let _ = FILTER.set(handle);
     crate::settings::on_change("VICTORY_LOG", refilter);
+    // (VIsta) `VICTORY_LOG_FILE=<path>`: the same lines in a file too, for
+    // front ends that keep no output of the run (XSEmu's custom runners).
+    let file = std::env::var_os("VICTORY_LOG_FILE")
+        .filter(|p| !p.is_empty())
+        .and_then(|p| {
+            let p = std::path::PathBuf::from(p);
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::File::create(p).ok()
+        })
+        .map(|f| {
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(f))
+        });
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(CAP)
@@ -39,6 +56,7 @@ pub fn init(default_level: &str) {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file)
         .try_init();
 }
 
