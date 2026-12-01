@@ -13,6 +13,9 @@
 //!   (RAM plus page file) under 96 GB, as the script decides it
 //!   (`VICTORY_LOW_MEMORY=1` forces it, `0` leaves it out).
 //!
+//! Then VIsta's own, over El1xr's ([`vista`]): what the survey of the other
+//! emulators found El1xr leaves out or sizes for its 32-thread test PC.
+//!
 //! A switch is set only where nothing set it already: the environment (a
 //! launcher, XSEmu, `--set`) and the user's settings file, which
 //! `victory_core::settings::init` puts in the environment first, both win.
@@ -87,14 +90,42 @@ fn memory_mb() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
-/// Every switch of the profile, in the order the script sets them (a later
-/// one wins), and the low-memory reason when that set is in.
-pub(crate) fn settings(low: Option<&str>) -> (Vec<(String, String)>, Option<String>) {
-    let mut out: Vec<(String, String)> = ALWAYS.iter().map(|&(k, v)| (k.into(), v.into())).collect();
-    out.extend(table("tuned"));
+/// VIsta's switches over El1xr's set, for a PC with `logical` processors.
+/// - `VICTORY_FAULT_UNLOCKED=1`: a write fault on a block a guard walk is
+///   closing opens its 4 KiB page beside the close instead of waiting for
+///   the walk (VIctory-NVIDIA's, carried by Neo; El1xr has it, off). Neo:
+///   the title's threads' fault time 17 to 3 ms a frame. Needs
+///   `VICTORY_GUARD_4K`, which El1xr's set turns on. Not in the cache key.
+/// - `VICTORY_WIDE_THREADS`: the copy loop's helper threads, half the
+///   logical processors (El1xr's 16 is half of its 9950X3D's 32): 8 on a
+///   5800X, where 16 for the submitting thread and 8 for the copy-back were
+///   24 helpers on 16 processors beside the title's own threads. On 32 or
+///   more, El1xr's value stands.
+pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
+    let mut out = vec![("VICTORY_FAULT_UNLOCKED".to_owned(), "1".to_owned())];
+    if logical < 32 {
+        out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
+    }
+    out
+}
+
+/// Every switch of the profile, one value each: the script's order (a
+/// later one wins), then VIsta's; and the low-memory reason when that set
+/// is in.
+pub(crate) fn settings(low: Option<&str>, logical: usize) -> (Vec<(String, String)>, Option<String>) {
+    let mut all: Vec<(String, String)> = ALWAYS.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+    all.extend(table("tuned"));
     let why = low.map(str::to_owned);
     if why.is_some() {
-        out.extend(table("lowMemory"));
+        all.extend(table("lowMemory"));
+    }
+    all.extend(vista(logical));
+    let mut out: Vec<(String, String)> = Vec::with_capacity(all.len());
+    for (k, v) in all {
+        match out.iter_mut().find(|(have, _)| *have == k) {
+            Some(slot) => slot.1 = v,
+            None => out.push((k, v)),
+        }
     }
     (out, why)
 }
@@ -111,7 +142,8 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
     let (ram, commit) = memory_mb();
     let setting = std::env::var("VICTORY_LOW_MEMORY").ok();
     let reason = low_memory(setting.as_deref(), ram, commit);
-    let (all, why) = settings(reason.as_deref());
+    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let (all, why) = settings(reason.as_deref(), logical);
     let mut set = 0;
     for (k, v) in all {
         if std::env::var_os(&k).is_none() {
@@ -185,10 +217,24 @@ mod tests {
 
     #[test]
     fn the_profile_always_has_the_oceans_readback() {
-        let (all, why) = settings(None);
+        let (all, why) = settings(None, 16);
         assert!(all.iter().any(|(k, v)| k == "VICTORY_OCEAN_READBACK" && v == "1"));
         assert!(why.is_none() && !all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
-        let (all, why) = settings(Some("RAM"));
+        let (all, why) = settings(Some("RAM"), 16);
         assert!(why.is_some() && all.iter().any(|(k, _)| k == "VICTORY_LIBRARY_CAP_MB"));
+    }
+
+    #[test]
+    fn vistas_switches_win_over_el1xrs_and_each_is_set_once() {
+        let value = |all: &[(String, String)], k: &str| all.iter().filter(|(have, _)| have == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        let (all, _) = settings(Some("RAM"), 16);
+        // El1xr's set has 16; a 5800X (16 logical processors) gets 8, once.
+        assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["8"]);
+        assert_eq!(value(&all, "VICTORY_FAULT_UNLOCKED"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_GUARD_4K"), ["1"], "fault unlocked needs the 4 KiB guards");
+        // Its own test PC (32) keeps El1xr's value.
+        let (all, _) = settings(None, 32);
+        assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
+        assert_eq!(value(&all, "VICTORY_WIDE_THREADS").len(), 1);
     }
 }
