@@ -33,6 +33,30 @@ So:
   cards cannot use DLSS frame generation). VIsta has FSR 3 frame generation from El1xr
   (`VICTORY_FRAME_GEN=fsr`, AMD's signed DLLs from `VICTORY_FSR_FG_DIR`).
 
+## The best today, for this PC (survey of 1 December 2026, evening)
+
+Ranked for an RTX 3080 10 GB, Ryzen 7 5800X, 32 GB: open-world frame rate on a comparable
+card first, then whether its tech fixes what limits VIsta now (textures refused on a full
+card, then the CPU preparing frames). Vice-Tay and Vilocity (ranked 1 and 4 on the i95
+standings) are blocked by Take-Two's DMCA notices of 1 December (HTTP 451), as are
+ScarlettPort and their forks; CuteBooty's victory-8gb is gone (404).
+
+| # | Emulator | PC | Open world, rendered | Tech worth taking |
+|---|---|---|---|---|
+| 1 | tolimanl/victory-hydra (cool_fox/VIctory unification) | RTX 3060 12 GB, Ryzen 5 5600X | 21.7 median (peak 22.8) at 1080p, DLSS Performance, FG off | CPU preparing 37-44 to 19-25 ms (scoped barriers opt-in, barrier elision in the shader compiler), traversal stutter waits, bcpack-v2 world load -55 % |
+| 2 | crbns/victory-tapin | RTX 3070 8 GB, Ryzen 9 3900X | 19.9 median second free roam, DLSS Performance; driving 13-17 | stays inside an 8 GB budget (over it 0 of 54 s): texture-block compaction (a drain of occupied blocks), no texture shown before its data lands |
+| 3 | giangero1/victory-rtx3070-8gb (foxhound) | RTX 3070 8 GB, 5800X3D | 24-26 open water boat, Series S, DLSS Performance | block-aware 8 GB eviction, neutral grey stand-ins for every texture kind instead of black |
+| 4 | Gonzamen/VIctory-NVIDIA-8GB | RTX 3070 8 GB, Ryzen 7 9700X | 15-17 median, up to 28, Series S | new textures admitted by real size not a flat 64 MiB (trustno1 #669), best-fit placement, render-target reserve 1.5 GB not 3 (refusals 36,000 to 10,400 a minute) |
+| 5 | skornuta/victory-memory-stack | RTX 5080 16 GB | ~17, Series X at 4K, unchanged | VRAM 12.6 to 8.55 GB with nothing drawn differently: slot eviction of idle textures past 60 % of the budget, GPU detile, allocator, prelude and staging trims (27 portable patches) |
+| 6 | El1xr (our base) | 5090, 9950X3D | ~24 at 1440p | already in VIsta |
+| 7 | kitty-core/Kitty6 (foxhound) | RTX 4070 12 GB | 16-19 at 6,000-8,000 draws | DLSS frame generation (RTX 40 only) |
+| 8 | lobomfz/victory-xmem | RX 9070 XT, Linux | | title memory mapped straight into the GPU by a patched RADV: Linux and AMD only, not portable to Windows/NVIDIA |
+
+What this says for VIsta: the 8 GB forks reach 15 to 26 fps because they **keep the card under
+its budget**, not because they draw less. VIsta's runs on 1 December were over it (94 to 106 %)
+with ~2 GB of host textures idle but still held by a slot. So the order is: free the card,
+then cut preparing.
+
 ## Taken
 
 | Part | From | Where | What it measured |
@@ -52,7 +76,19 @@ So:
 | **Every large texture made level by level** (`VICTORY_LEVELS_ALL=1`, new in VIsta): the texture caps reach all of them, so a full card shows them smaller instead of refusing them ("crummy, but everything shows") | VIsta | `tiles.rs`, `resource.rs`, profile | before: 1,626 such textures (333 MB) and 23,632 made whole (3,599 MB), refused 479 to 547 times a run; the halved card copies (above) cost fps, Series X 11.4 to 4.8, kept as the owner's choice while textures come right |
 | **Series S system**: a 1920x1080 output (the title's FidelityFX takes no more: ScarlettPort #635) and the ray-tracing skinning passes left out (`VICTORY_SKIP_RT_SKIN=1`), on `--console series-s` or `VICTORY_CONSOLE=series-s` | VIsta, from ScarlettPort's measurements | profile | ScarlettPort, Series S on an RTX 3060: about 60 % more frames from the skip; not measured here yet |
 
-## Next, in order
+| **Idle textures let go when the card is full** (`VICTORY_IDLE_EVICT_CARD=1`, new in VIsta, with El1xr's `VICTORY_IDLE_EVICT_S=5`): El1xr's idle evict acted only on low free commit (and was off); now it also acts while the texture queue is refused for room | skornuta/victory-memory-stack's slot eviction, on El1xr's idle evict | `idle_evict.rs`, profile | run of 1 December (halved card copies): ~1,995 MB "filled idle but held", 479 refusals, 7,692 MB in use |
+
+## Next, in order (from the survey above)
+
+A. **Gonzamen's admission by real size** (trustno1 #669) and **best-fit placement**, then the
+   render-target reserve (ours is 978 MB already).
+B. **tapin's texture-block drain** (xmem calls it `VICTORY_POOL_MOVE`): occupied blocks emptied
+   under pressure, so freed space is usable, not fragmented.
+C. **Hydra's preparing cuts** (37-44 to 19-25 ms on a 5600X): the way past ~15 fps once the
+   card has room.
+D. The rest of the memory stack (GPU detile ring trim, allocator and prelude trims), mostly RAM.
+
+## Earlier list
 
 0. **Downscale the host textures the caps do not reach** (23,632 of them, 3.6 GB at Series S):
    VI-BR's `VICTORY_TEXTURE_MIP_DROP` (Marvisak/VIctory PR 2146, antikohza; about 460 lines

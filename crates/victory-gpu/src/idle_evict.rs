@@ -55,6 +55,13 @@ const DEFAULT_FLOOR_MB: u64 = 6_144;
 static IDLE: Live = Live::new("VICTORY_IDLE_EVICT_S", secs_bits);
 static FLOOR: Live = Live::new("VICTORY_IDLE_EVICT_MB", floor_bits);
 static WIDE: Live = Live::flag("VICTORY_IDLE_EVICT_WIDE");
+/// (VIsta) `VICTORY_IDLE_EVICT_CARD=1` (live): act also while the card is full, the texture
+/// queue refusing new copies (`crate::resource::room`), whatever the free commit. The idea is
+/// skornuta/victory-memory-stack's slot eviction (`VICTORY_SLOT_EVICT`: idle textures a slot
+/// still shows go when VRAM passes a line); the machinery is El1xr's, which makes them again
+/// at their next table read. On a 10 GB card ~2 GB of the card's host textures sat
+/// "filled idle but held" while new ones were refused.
+static CARD: Live = Live::flag("VICTORY_IDLE_EVICT_CARD");
 
 fn secs_bits(value: Option<&str>) -> u64 {
     value
@@ -96,12 +103,13 @@ pub(crate) fn plan() -> Option<Plan> {
         FLOOR.get(),
         crate::commitline::free_commit(),
         WIDE.get_bool(),
+        CARD.get_bool() && !crate::resource::room(),
     )
 }
 
-fn plan_for(secs: Option<u64>, floor: u64, free: u64, wide: bool) -> Option<Plan> {
+fn plan_for(secs: Option<u64>, floor: u64, free: u64, wide: bool, card_full: bool) -> Option<Plan> {
     let secs = secs?;
-    let need = if floor == 0 {
+    let need = if floor == 0 || card_full {
         STEP
     } else {
         floor.checked_sub(free).filter(|&n| n > 0)?.min(STEP)
@@ -304,10 +312,10 @@ mod tests {
     fn it_acts_only_when_set_and_under_the_floor() {
         victory_core::settings::check_live("VICTORY_IDLE_EVICT_S", "5", idle_s, None, Some(5));
         const MB: u64 = 1 << 20;
-        assert_eq!(plan_for(None, 6144 * MB, 0, false), None);
-        assert_eq!(plan_for(Some(5), 6144 * MB, 6144 * MB, false), None);
-        assert_eq!(plan_for(Some(5), 6144 * MB, 7000 * MB, false), None);
-        let p = plan_for(Some(5), 6144 * MB, 6000 * MB, true).unwrap();
+        assert_eq!(plan_for(None, 6144 * MB, 0, false, false), None);
+        assert_eq!(plan_for(Some(5), 6144 * MB, 6144 * MB, false, false), None);
+        assert_eq!(plan_for(Some(5), 6144 * MB, 7000 * MB, false, false), None);
+        let p = plan_for(Some(5), 6144 * MB, 6000 * MB, true, false).unwrap();
         assert_eq!(
             p,
             Plan {
@@ -317,8 +325,8 @@ mod tests {
                 wide: true
             }
         );
-        assert_eq!(plan_for(Some(5), 6144 * MB, 0, false).unwrap().need, STEP);
-        assert_eq!(plan_for(Some(5), 0, 50_000 * MB, false).unwrap().need, STEP);
+        assert_eq!(plan_for(Some(5), 6144 * MB, 0, false, false).unwrap().need, STEP);
+        assert_eq!(plan_for(Some(5), 0, 50_000 * MB, false, false).unwrap().need, STEP);
         assert_eq!(frames(1), 60);
         assert_eq!(floor_bits(None), DEFAULT_FLOOR_MB * MB);
         assert_eq!(floor_bits(Some("0")), 0);
@@ -327,6 +335,14 @@ mod tests {
     /// A texture let go here is made at once by the next table read until the title releases
     /// it, made again or not; one never let go is left to the table as before. One that came
     /// back is not picked again for a while.
+    #[test]
+    fn a_full_card_acts_whatever_the_free_commit() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(plan_for(Some(5), 6144 * MB, 7000 * MB, false, false), None);
+        assert_eq!(plan_for(Some(5), 6144 * MB, 7000 * MB, false, true).unwrap().need, STEP);
+        assert_eq!(plan_for(None, 6144 * MB, 7000 * MB, false, true), None);
+    }
+
     #[test]
     fn a_table_never_leaves_a_texture_let_go_here_null() {
         const T: usize = 0x1d1e_0000;

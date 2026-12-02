@@ -124,6 +124,12 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // mode (no windows on the card) says it costs about half the frame rate.
     out.push(("VICTORY_CARD_WINDOWS_MB".to_owned(), "768".to_owned()));
     out.push(("VICTORY_CARD_BUFFERS_MB".to_owned(), "768".to_owned()));
+    // Idle textures a slot still shows let go while the card is full (the memory stack's
+    // slot eviction, on El1xr's idle evict, which makes them again at their next table read):
+    // the run of 1 December held ~2 GB of them "filled idle but held" while 479 texture
+    // batches were refused. Five seconds unread, like El1xr's own idle time for the card.
+    out.push(("VICTORY_IDLE_EVICT_S".to_owned(), "5".to_owned()));
+    out.push(("VICTORY_IDLE_EVICT_CARD".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
