@@ -34,6 +34,7 @@ const GROUP_ORDER: &[&str] = &[
     "Display",
     "Submission",
     "Memory",
+    "Textures",
     "Streaming",
     "Threads",
     "Shaders",

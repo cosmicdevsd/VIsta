@@ -78,6 +78,8 @@ pub enum Item {
     PcControls,
     MouseSpeed,
     InvertLook,
+    TextureScale,
+    FreeTextures,
     OpenAdvanced,
 }
 
@@ -107,6 +109,8 @@ impl Item {
             Item::PcControls => "Keyboard and mouse",
             Item::MouseSpeed => "Mouse look speed",
             Item::InvertLook => "Invert mouse look",
+            Item::TextureScale => "Texture scale",
+            Item::FreeTextures => "Free unused textures",
             Item::OpenAdvanced => "Open advanced settings",
         }
     }
@@ -116,6 +120,8 @@ impl Item {
         match self {
             Item::RayTracing => Some("The first start after turning it on takes longer."),
             Item::VariableRefresh => Some("For G-SYNC and FreeSync screens."),
+            Item::TextureScale => Some("Smaller fits more on the card: crummier, but everything shows."),
+            Item::FreeTextures => Some("On a full card, textures nothing has read lately make room for new ones."),
             Item::Trainer => Some("F8 opens the trainer: time, weather, vehicles and more."),
             Item::ReportKey => Some("Hold F11 (or View + RS) to save a report of the last few seconds."),
             // The keys, one line a row (the full list is the setting's help under Advanced).
@@ -148,6 +154,8 @@ impl Item {
             Item::PcControls => &["VICTORY_PC_CONTROLS"],
             Item::MouseSpeed => &["VICTORY_PC_MOUSE_SENS"],
             Item::InvertLook => &["VICTORY_PC_INVERT_Y"],
+            Item::TextureScale => &["VICTORY_TEXTURE_SCALE"],
+            Item::FreeTextures => &["VICTORY_IDLE_EVICT_CARD"],
             Item::OpenAdvanced => &[],
         }
     }
@@ -177,6 +185,7 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             if is_on(get("VICTORY_FRAME_GEN"), "dlss") {
                 v.push(Item::FrameGenMult);
             }
+            v.extend([Item::TextureScale, Item::FreeTextures]);
             v
         }
         2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
@@ -262,7 +271,15 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
             })
             .collect(),
         Item::RayTracing => vec![pair("off", "Off"), pair("on", "On")],
-        Item::FrameGen => vec![pair("off", "Off"), pair("dlss", "On")],
+        // (VIsta) FSR 3 first: DLSS frame generation needs an RTX 40 or newer.
+        Item::FrameGen => vec![pair("off", "Off"), pair("fsr", "FSR 3"), pair("dlss", "DLSS (RTX 40+)")],
+        Item::TextureScale => vec![
+            pair("full", "Full"),
+            pair("2048", "2048"),
+            pair("1024", "1024"),
+            pair("512", "512"),
+            pair("256", "256"),
+        ],
         Item::FrameGenMult => mult_choices(
             crate::dlssg_status::device_max_mult(),
             crate::dlssg_status::dynamic_ok(),
@@ -287,7 +304,8 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
         | Item::SkipIntro
         | Item::Trainer
         | Item::PcControls
-        | Item::InvertLook => {
+        | Item::InvertLook
+        | Item::FreeTextures => {
             vec![pair("0", "Off"), pair("1", "On")]
         }
         Item::Sound => vec![pair("0", "On"), pair("1", "Muted")],
@@ -337,7 +355,9 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
                 .unwrap_or(1)
         }
         Item::RayTracing => usize::from(value("VICTORY_RAY_TRACING").is_some_and(|v| v != "off")),
-        Item::FrameGen => usize::from(value("VICTORY_FRAME_GEN").is_some_and(|v| v != "off")),
+        Item::FrameGen => value("VICTORY_FRAME_GEN").and_then(|v| find(&v)).unwrap_or(0),
+        Item::TextureScale => value("VICTORY_TEXTURE_SCALE").and_then(|v| find(&v)).unwrap_or(0),
+        Item::FreeTextures => usize::from(is_on(get("VICTORY_IDLE_EVICT_CARD"), "1")),
         // More than the card can do shows (and runs) as its most.
         Item::FrameGenMult => {
             let most = list.iter().filter(|(k, _)| k != "auto").count().saturating_sub(1);
@@ -499,7 +519,9 @@ pub fn readout(
 
 /// The player label of a setting that waits for a restart, or `None` for advanced settings.
 fn label_of(name: &str) -> Option<&'static str> {
-    const ITEMS: [Item; 18] = [
+    const ITEMS: [Item; 20] = [
+        Item::TextureScale,
+        Item::FreeTextures,
         Item::PcControls,
         Item::MouseSpeed,
         Item::InvertLook,
@@ -719,7 +741,9 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 19] = [
+    const ALL: [Item; 21] = [
+        Item::TextureScale,
+        Item::FreeTextures,
         Item::PcControls,
         Item::MouseSpeed,
         Item::InvertLook,
@@ -813,10 +837,10 @@ mod tests {
                 Item::Quality,
             ]
         );
-        assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen]);
+        assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen, Item::TextureScale, Item::FreeTextures]);
         assert_eq!(
             rows(1, &with(&[("VICTORY_FRAME_GEN", "dlss")])),
-            [Item::RayTracing, Item::FrameGen, Item::FrameGenMult]
+            [Item::RayTracing, Item::FrameGen, Item::FrameGenMult, Item::TextureScale, Item::FreeTextures]
         );
         assert_eq!(
             rows(2, &with(&[])),
@@ -927,7 +951,7 @@ mod tests {
         );
         assert_eq!(
             step(Item::FrameGen, &title, 1),
-            [("VICTORY_FRAME_GEN", "dlss".to_string())]
+            [("VICTORY_FRAME_GEN", "fsr".to_string())]
         );
         assert_eq!(
             step(Item::FrameGenMult, &title, 1),

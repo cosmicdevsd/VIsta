@@ -98,7 +98,12 @@ pub(crate) fn permanent() -> u32 {
     static MOST: OnceLock<u32> = OnceLock::new();
     *MOST.get_or_init(|| {
         let levels_on_demand = std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1");
-        let most = std::env::var("VICTORY_TEXTURE_MAX_TILES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        // (VIsta) `VICTORY_TEXTURE_SCALE` (the menu's Texture scale) wins over the raw tiles.
+        let most = std::env::var("VICTORY_TEXTURE_SCALE")
+            .ok()
+            .and_then(|v| scale_tiles(&v))
+            .or_else(|| std::env::var("VICTORY_TEXTURE_MAX_TILES").ok().and_then(|v| v.trim().parse::<u32>().ok()))
+            .unwrap_or(0);
         if levels_on_demand && most != 0 {
             tracing::info!(most_tiles = most, "texture max: levels larger than this never get card memory (VICTORY_TEXTURE_MAX_TILES)");
             most
@@ -106,6 +111,20 @@ pub(crate) fn permanent() -> u32 {
             0
         }
     })
+}
+
+/// (VIsta) `VICTORY_TEXTURE_SCALE`: the largest level kept, as its side at one byte a pixel
+/// (BC3/BC7; a BC1 texture keeps one size larger), in 64 KiB tiles: `full` none, `2048` 64,
+/// `1024` 16, `512` 4, `256` 1.
+pub(crate) fn scale_tiles(value: &str) -> Option<u32> {
+    match value.trim() {
+        "full" => Some(0),
+        "2048" => Some(64),
+        "1024" => Some(16),
+        "512" => Some(4),
+        "256" => Some(1),
+        _ => None,
+    }
 }
 
 /// The smaller of two caps, 0 meaning none.

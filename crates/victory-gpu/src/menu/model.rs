@@ -245,11 +245,34 @@ pub const SECTIONS: &[(&str, Sections)] = &[(
     ],
 )];
 
+/// (VIsta) The Textures tab's sections.
+pub const TEXTURE_SECTIONS: Sections = &[
+    (
+        "Size",
+        &["VICTORY_TEXTURE_SCALE", "VICTORY_LEVELS_ALL", "VICTORY_TEXTURE_SHRINK"],
+    ),
+    (
+        "Card memory",
+        &[
+            "VICTORY_TEXTURE_ROOM_PERCENT",
+            "VICTORY_CARD_WINDOWS_MB",
+            "VICTORY_CARD_BUFFERS_MB",
+        ],
+    ),
+    (
+        "Letting go",
+        &["VICTORY_IDLE_EVICT_CARD", "VICTORY_IDLE_EVICT_S", "VICTORY_VRAM_IDLE_MS"],
+    ),
+];
+
 /// The heading of a sectioned tab's remaining settings.
 pub const OTHER: &str = "Other";
 
 /// `group`'s sections, if its tab has them.
 pub fn sections(group: &str) -> Option<Sections> {
+    if group == "Textures" {
+        return Some(TEXTURE_SECTIONS);
+    }
     SECTIONS.iter().find(|(g, _)| *g == group).map(|&(_, s)| s)
 }
 
@@ -261,6 +284,16 @@ const NAMED: &[(&str, &[(&str, &str)])] = &[
             ("off", "Off"),
             ("on", "On"),
             ("native", "Native DXR"),
+        ],
+    ),
+    (
+        "VICTORY_TEXTURE_SCALE",
+        &[
+            ("full", "Full"),
+            ("2048", "2048"),
+            ("1024", "1024"),
+            ("512", "512"),
+            ("256", "256"),
         ],
     ),
     (

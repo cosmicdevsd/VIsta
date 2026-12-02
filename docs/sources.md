@@ -78,10 +78,13 @@ then cut preparing.
 
 | **Idle textures let go when the card is full** (`VICTORY_IDLE_EVICT_CARD=1`, new in VIsta, with El1xr's `VICTORY_IDLE_EVICT_S=5`): El1xr's idle evict acted only on low free commit (and was off); now it also acts while the texture queue is refused for room | skornuta/victory-memory-stack's slot eviction, on El1xr's idle evict | `idle_evict.rs`, profile | run of 1 December (halved card copies): ~1,995 MB "filled idle but held", 479 refusals, 7,692 MB in use |
 
+| **The render-target reserve given up once targets settle** (`VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=20000`; El1xr has it, from foxhound 21b040da and trustno1 #1179, but off) | Gonzamen/VIctory-NVIDIA-8GB | profile | run of 1 December: 978 MB kept for targets in every one of 479 refusals |
+| **Textures tab and F9 player-menu rows**: Texture scale (Full / 2048 / 1024 / 512 / 256, `VICTORY_TEXTURE_SCALE`, new), Free unused textures, and Frame generation offers FSR 3 (it offered only DLSS, which RTX 30 cards cannot run) | VIsta, on El1xr's menu | `menu/player.rs`, `menu/model.rs`, `menu/state.rs`, `tiles/shrink.rs` | |
+
 ## Next, in order (from the survey above)
 
-A. **Gonzamen's admission by real size** (trustno1 #669) and **best-fit placement**, then the
-   render-target reserve (ours is 978 MB already).
+A. **Gonzamen's admission by real size** (trustno1 #669: the PR is gone with VIctory-NVIDIA,
+   its merge into Gonzamen's fork is not found yet) and **best-fit placement**.
 B. **tapin's texture-block drain** (xmem calls it `VICTORY_POOL_MOVE`): occupied blocks emptied
    under pressure, so freed space is usable, not fragmented.
 C. **Hydra's preparing cuts** (37-44 to 19-25 ms on a 5600X): the way past ~15 fps once the
