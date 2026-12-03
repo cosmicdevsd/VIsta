@@ -25,6 +25,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 /// Tiles (64 KiB) of the largest level given while half shrunk, and while quarter shrunk.
 pub(crate) const HALF: u32 = 16;
 pub(crate) const QUARTER: u32 = 4;
+/// (VIsta) The cap under 256: no standard level gets the card's memory, only the packed small
+/// levels (the tail, every level under the card's tile shape: under 256x256 at one byte a
+/// texel, 128x128 at four), so the texture shows from its tail. A texture without a tail keeps
+/// its smallest level ([`allowed`]).
+pub(crate) const TAIL: u32 = u32::MAX;
 /// Percent of the budget past which no new texture is let through.
 const HARD: u64 = 96;
 
@@ -124,9 +129,10 @@ fn fixed() -> u32 {
 
 /// (VIsta) `VICTORY_TEXTURE_SCALE`: the largest level kept, as its side at one byte a pixel
 /// (BC3/BC7; a BC1 texture keeps one size larger), in 64 KiB tiles: `full` none, `2048` 64,
-/// `1024` 16, `512` 4, `256` 1.
+/// `1024` 16, `512` 4, `256` 1, `128` [`TAIL`] (the small levels alone).
 pub(crate) fn scale_tiles(value: &str) -> Option<u32> {
     match value.trim() {
+        "128" => Some(TAIL),
         "full" => Some(0),
         "2048" => Some(64),
         "1024" => Some(16),
@@ -136,10 +142,11 @@ pub(crate) fn scale_tiles(value: &str) -> Option<u32> {
     }
 }
 
-/// The smaller of two caps, 0 meaning none.
+/// The smaller of two caps, 0 meaning none and [`TAIL`] the smallest.
 pub(crate) fn tighter(a: u32, b: u32) -> u32 {
     match (a, b) {
         (0, x) | (x, 0) => x,
+        (TAIL, _) | (_, TAIL) => TAIL,
         (a, b) => a.min(b),
     }
 }
@@ -192,15 +199,26 @@ static LET: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Of `levels`, the ones a level of `standard[level]` tiles may be given under `cap`; the
-/// packed levels (from `standard.len()` on) always.
+/// packed levels (from `standard.len()` on) always. (VIsta) Where none of `levels` would be
+/// left and none of them is packed, the smallest standard level named stays: a texture with no
+/// tail still shows, crummy, where it showed nothing.
 pub(crate) fn allowed(standard: &[u32], levels: u32, cap: u32) -> u32 {
     if cap == 0 {
         return levels;
     }
     let mut out = levels;
     for (level, &tiles) in standard.iter().enumerate().take(32) {
-        if tiles > cap {
+        if cap == TAIL || tiles > cap {
             out &= !(1 << level);
+        }
+    }
+    if out == 0 && levels != 0 {
+        // The highest bit named is the smallest level named (a packed one would have stayed);
+        // kept only where it is the texture's smallest, so a texture whose small levels are
+        // not named yet gets no large one past the cap.
+        let smallest = 31 - levels.leading_zeros();
+        if smallest as usize + 1 >= standard.len() {
+            out = 1 << smallest;
         }
     }
     if out != levels {
@@ -251,6 +269,23 @@ mod tests {
         // and keeps 2048x2048 (64) and below.
         let standard = [256, 64, 16, 4, 1];
         assert_eq!(allowed(&standard, 0xff, tighter(0, 64)), 0b1111_1110);
+    }
+
+    #[test]
+    fn the_tail_cap_keeps_the_packed_levels_and_a_tailless_texture_its_smallest() {
+        // 4096 .. 256 standard, then 3 packed levels: the tail alone.
+        let standard = [256, 64, 16, 4, 1];
+        assert_eq!(allowed(&standard, 0xff, TAIL), 0b1110_0000);
+        // No tail (one 1024x1024 level): it keeps that level rather than nothing.
+        assert_eq!(allowed(&[16], 0b1, TAIL), 0b1);
+        assert_eq!(allowed(&[16], 0b1, 4), 0b1);
+        // Two levels, no tail, cap 1: the smaller (4 tiles) stays.
+        assert_eq!(allowed(&[16, 4], 0b11, 1), 0b10);
+        // Only the large level named yet: nothing, not it.
+        assert_eq!(allowed(&[16, 4], 0b01, 1), 0);
+        assert_eq!(tighter(TAIL, 64), TAIL);
+        assert_eq!(tighter(0, TAIL), TAIL);
+        assert_eq!(scale_tiles("128"), Some(TAIL));
     }
 
     #[test]

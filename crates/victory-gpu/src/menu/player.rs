@@ -79,6 +79,8 @@ pub enum Item {
     MouseSpeed,
     InvertLook,
     TextureScale,
+    AutoBest,
+    AutoWorst,
     FreeTextures,
     OpenAdvanced,
 }
@@ -110,6 +112,8 @@ impl Item {
             Item::MouseSpeed => "Mouse look speed",
             Item::InvertLook => "Invert mouse look",
             Item::TextureScale => "Texture scale",
+            Item::AutoBest => "Auto: largest size",
+            Item::AutoWorst => "Auto: smallest size",
             Item::FreeTextures => "Free unused textures",
             Item::OpenAdvanced => "Open advanced settings",
         }
@@ -121,6 +125,8 @@ impl Item {
             Item::RayTracing => Some("The first start after turning it on takes longer."),
             Item::VariableRefresh => Some("For G-SYNC and FreeSync screens."),
             Item::TextureScale => Some("Auto fits the card as you play. Smaller: crummier, but everything shows."),
+            Item::AutoBest => Some("The sharpest Auto may go when the card has room."),
+            Item::AutoWorst => Some("The crummiest Auto may go when the card is full."),
             Item::FreeTextures => Some("On a full card, textures nothing has read lately make room for new ones."),
             Item::Trainer => Some("F8 opens the trainer: time, weather, vehicles and more."),
             Item::ReportKey => Some("Hold F11 (or View + RS) to save a report of the last few seconds."),
@@ -155,6 +161,8 @@ impl Item {
             Item::MouseSpeed => &["VICTORY_PC_MOUSE_SENS"],
             Item::InvertLook => &["VICTORY_PC_INVERT_Y"],
             Item::TextureScale => &["VICTORY_TEXTURE_SCALE"],
+            Item::AutoBest => &["VICTORY_SAGTS_BEST"],
+            Item::AutoWorst => &["VICTORY_SAGTS_WORST"],
             Item::FreeTextures => &["VICTORY_IDLE_EVICT_CARD"],
             Item::OpenAdvanced => &[],
         }
@@ -185,7 +193,12 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             if is_on(get("VICTORY_FRAME_GEN"), "dlss") {
                 v.push(Item::FrameGenMult);
             }
-            v.extend([Item::TextureScale, Item::FreeTextures]);
+            v.push(Item::TextureScale);
+            // (VIsta) Auto's limits, while the scale is Auto (unset: VIsta's profile's Auto).
+            if get("VICTORY_TEXTURE_SCALE").is_none_or(|v| v.trim() == "auto" || v.trim().is_empty()) {
+                v.extend([Item::AutoBest, Item::AutoWorst]);
+            }
+            v.push(Item::FreeTextures);
             v
         }
         2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
@@ -280,6 +293,16 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
             pair("1024", "1024"),
             pair("512", "512"),
             pair("256", "256"),
+            pair("128", "128 (smallest)"),
+        ],
+        Item::AutoBest | Item::AutoWorst => vec![
+            pair("full", "Full"),
+            pair("4096", "4096"),
+            pair("2048", "2048"),
+            pair("1024", "1024"),
+            pair("512", "512"),
+            pair("256", "256"),
+            pair("128", "128 (smallest)"),
         ],
         Item::FrameGenMult => mult_choices(
             crate::dlssg_status::device_max_mult(),
@@ -358,6 +381,8 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
         Item::RayTracing => usize::from(value("VICTORY_RAY_TRACING").is_some_and(|v| v != "off")),
         Item::FrameGen => value("VICTORY_FRAME_GEN").and_then(|v| find(&v)).unwrap_or(0),
         Item::TextureScale => value("VICTORY_TEXTURE_SCALE").and_then(|v| find(&v)).unwrap_or(0),
+        Item::AutoBest => value("VICTORY_SAGTS_BEST").and_then(|v| find(&v)).unwrap_or(0),
+        Item::AutoWorst => value("VICTORY_SAGTS_WORST").and_then(|v| find(&v)).unwrap_or(list.len().saturating_sub(1)),
         Item::FreeTextures => usize::from(is_on(get("VICTORY_IDLE_EVICT_CARD"), "1")),
         // More than the card can do shows (and runs) as its most.
         Item::FrameGenMult => {
@@ -742,8 +767,10 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 21] = [
+    const ALL: [Item; 23] = [
         Item::TextureScale,
+        Item::AutoBest,
+        Item::AutoWorst,
         Item::FreeTextures,
         Item::PcControls,
         Item::MouseSpeed,
@@ -838,10 +865,26 @@ mod tests {
                 Item::Quality,
             ]
         );
-        assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen, Item::TextureScale, Item::FreeTextures]);
+        assert_eq!(
+            rows(1, &with(&[])),
+            [Item::RayTracing, Item::FrameGen, Item::TextureScale, Item::AutoBest, Item::AutoWorst, Item::FreeTextures]
+        );
         assert_eq!(
             rows(1, &with(&[("VICTORY_FRAME_GEN", "dlss")])),
-            [Item::RayTracing, Item::FrameGen, Item::FrameGenMult, Item::TextureScale, Item::FreeTextures]
+            [
+                Item::RayTracing,
+                Item::FrameGen,
+                Item::FrameGenMult,
+                Item::TextureScale,
+                Item::AutoBest,
+                Item::AutoWorst,
+                Item::FreeTextures
+            ]
+        );
+        // A fixed scale has no limits to set.
+        assert_eq!(
+            rows(1, &with(&[("VICTORY_TEXTURE_SCALE", "512")])),
+            [Item::RayTracing, Item::FrameGen, Item::TextureScale, Item::FreeTextures]
         );
         assert_eq!(
             rows(2, &with(&[])),

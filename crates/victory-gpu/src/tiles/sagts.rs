@@ -27,8 +27,13 @@ use std::sync::{Mutex, OnceLock};
 use victory_core::settings::Live;
 
 /// The caps, in 64 KiB tiles, from the most detail (0: none) to the least. One byte a texel:
-/// 4096, ~2896, 2048, ~1448, 1024, ~724, 512, ~362, 256 a side.
-pub(crate) const STEPS: [u32; 10] = [0, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+/// 4096, ~2896, 2048, ~1448, 1024, ~724, 512, ~362, 256 a side, then the small levels alone
+/// (`super::shrink::TAIL`, 128 and under).
+pub(crate) const STEPS: [u32; 11] = [0, 256, 128, 64, 32, 16, 8, 4, 2, 1, super::shrink::TAIL];
+
+/// The menu's sizes, the step each is: the limits' values.
+const SIZES: [(&str, usize); 7] =
+    [("full", 0), ("4096", 1), ("2048", 3), ("1024", 5), ("512", 7), ("256", 9), ("128", 10)];
 /// Where it starts: 64 tiles (2048 a side), VIsta's old fixed scale.
 const START: usize = 3;
 /// Seconds a step waits for the card to show it before the next step down.
@@ -45,6 +50,27 @@ const MARGIN: u64 = 8;
 const COOL: u32 = 45;
 /// Points over the aim (or times the misses) at which it waits only [`FAR_HOLD`] between steps.
 const FAR: u64 = 3;
+
+/// `VICTORY_SAGTS_BEST` / `VICTORY_SAGTS_WORST` (live): the largest and smallest size it may
+/// pick, as [`SIZES`] names them; full and 128 (the small levels alone) when unset.
+static BEST: Live = Live::new("VICTORY_SAGTS_BEST", |v| v.and_then(size_step).unwrap_or(0) as u64);
+static WORST: Live = Live::new("VICTORY_SAGTS_WORST", |v| v.and_then(size_step).unwrap_or(STEPS.len() - 1) as u64);
+
+/// The step a size of [`SIZES`] is.
+fn size_step(value: &str) -> Option<usize> {
+    SIZES.iter().find(|(n, _)| *n == value.trim()).map(|&(_, step)| step)
+}
+
+/// `step` within the limits `best`..=`worst` (a best past the worst gives way to it).
+pub(crate) fn within(step: usize, best: usize, worst: usize) -> usize {
+    let worst = worst.min(STEPS.len() - 1);
+    step.clamp(best.min(worst), worst)
+}
+
+/// The limits now.
+fn limits() -> (usize, usize) {
+    (BEST.get() as usize, WORST.get() as usize)
+}
 
 static TARGET: Live = Live::new("VICTORY_SAGTS_TARGET", |v| {
     v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(96, |p| p.clamp(50, 97))
@@ -143,7 +169,11 @@ pub(crate) fn next(s: State, percent: u64, misses: u64, target: u64, limit: u64)
 
 /// One byte a texel, the side of a square level of `tiles` (0: full).
 fn side(tiles: u32) -> u32 {
-    if tiles == 0 { 0 } else { (f64::from(tiles) * 65536.0).sqrt().round() as u32 }
+    match tiles {
+        0 => 0,
+        super::shrink::TAIL => 128,
+        t => (f64::from(t) * 65536.0).sqrt().round() as u32,
+    }
 }
 
 /// Judges the step again once a second.
@@ -163,6 +193,8 @@ fn judge() {
     let (target, limit) = (TARGET.get(), MISSES_OK.get());
     let was = state.step;
     *state = next(*state, percent, misses, target, limit);
+    let (best, worst) = limits();
+    state.step = within(state.step, best, worst);
     PERCENT.store(percent, Relaxed);
     if state.step != was {
         STEP.store(state.step, Relaxed);
@@ -187,7 +219,8 @@ fn judge() {
 /// The cap now, in tiles (0: none).
 pub(crate) fn cap() -> u32 {
     judge();
-    STEPS[STEP.load(Relaxed)]
+    let (best, worst) = limits();
+    STEPS[within(STEP.load(Relaxed), best, worst)]
 }
 
 /// For the commit line.
@@ -295,5 +328,21 @@ mod tests {
         assert_eq!(side(128), 2896);
         assert_eq!(side(64), 2048);
         assert_eq!(side(1), 256);
+        assert_eq!(side(super::super::shrink::TAIL), 128);
+    }
+
+    #[test]
+    fn the_limits_hold_it() {
+        assert_eq!(size_step("full"), Some(0));
+        assert_eq!(size_step("1024"), Some(5));
+        assert_eq!(size_step("128"), Some(STEPS.len() - 1));
+        assert_eq!(size_step("bogus"), None);
+        // Best 2048 (3), worst 512 (7).
+        assert_eq!(within(0, 3, 7), 3);
+        assert_eq!(within(5, 3, 7), 5);
+        assert_eq!(within(10, 3, 7), 7);
+        // A best set past the worst gives way.
+        assert_eq!(within(0, 9, 5), 5);
+        assert_eq!(within(10, 0, 99), 10);
     }
 }

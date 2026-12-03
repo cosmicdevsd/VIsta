@@ -253,6 +253,8 @@ pub const TEXTURE_SECTIONS: Sections = &[
             "VICTORY_TEXTURE_SCALE",
             "VICTORY_SAGTS_TARGET",
             "VICTORY_SAGTS_MISSES",
+            "VICTORY_SAGTS_BEST",
+            "VICTORY_SAGTS_WORST",
             "VICTORY_LEVELS_ALL",
             "VICTORY_TEXTURE_SHRINK",
         ],
@@ -301,6 +303,7 @@ const NAMED: &[(&str, &[(&str, &str)])] = &[
             ("1024", "1024"),
             ("512", "512"),
             ("256", "256"),
+            ("128", "128 (smallest)"),
         ],
     ),
     (

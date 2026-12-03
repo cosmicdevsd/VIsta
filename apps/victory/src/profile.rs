@@ -138,6 +138,13 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // every one of the 479 refusals of 1 December had 978 MB of the card kept for targets
     // that never came.
     out.push(("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS".to_owned(), "20000".to_owned()));
+    // (2 December, one measuring run) Why repeated draws are prepared again: the binds made
+    // 4,600-6,700 new descriptor tables a frame (67 ms of the title's threads) and found 1,400-2,300
+    // ready. TABLE_MISS_DIAG says why each was not found (it slows the run: one locked map), and
+    // GPU_AUDIT counts the title's SetPredication calls, which VIsta does not act on yet (the
+    // draws the title hides behind its occlusion queries are bound and drawn all the same).
+    out.push(("VICTORY_TABLE_MISS_DIAG".to_owned(), "1".to_owned()));
+    out.push(("VICTORY_GPU_AUDIT".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
