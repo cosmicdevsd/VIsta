@@ -228,10 +228,16 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
     let args: Vec<String> = std::env::args().collect();
     let series_s_run = console_is_series_s(&args, std::env::var("VICTORY_CONSOLE").ok().as_deref());
     let (mut all, why) = settings(reason.as_deref(), logical, series_s_run);
-    if let Some(dir) = fsr_dir(std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)) {
-        all.push(("VICTORY_FSR_FG_DIR".into(), dir.display().to_string()));
-    }
     let mut set = 0;
+    // AMD's DLLs from VIsta's folder unless the folder already named holds them: the run of
+    // 2 December looked beside victory.exe and presented without frame generation.
+    if let Some(dir) = fsr_dir(std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
+        && !std::env::var_os("VICTORY_FSR_FG_DIR").is_some_and(|d| has_fsr(std::path::Path::new(&d)))
+    {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { std::env::set_var("VICTORY_FSR_FG_DIR", &dir) };
+        set += 1;
+    }
     for (k, v) in all {
         if std::env::var_os(&k).is_none() {
             // SAFETY: forwarded from this function's contract.
@@ -254,10 +260,14 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
 /// generation itself is turned on in the menu, `VICTORY_FRAME_GEN=fsr`).
 pub(crate) fn fsr_dir(local_app_data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     let dir = local_app_data?.join("VIsta").join("fsr");
+    has_fsr(&dir).then_some(dir)
+}
+
+/// Whether `dir` holds AMD's FidelityFX loader (or the SDK's single DLL).
+pub(crate) fn has_fsr(dir: &std::path::Path) -> bool {
     ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_dx12.dll"]
         .iter()
         .any(|n| dir.join(n).is_file())
-        .then_some(dir)
 }
 
 /// A `run` under a front end that names the data folder (XSEmu does) and

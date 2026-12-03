@@ -277,6 +277,11 @@ fn main() -> Result<()> {
         ),
         None => tracing::info!("VIsta's built-in profile off (VICTORY_BUILTIN_PROFILE=0)"),
     }
+    tracing::info!(
+        frame_gen = std::env::var("VICTORY_FRAME_GEN").unwrap_or_default(),
+        fsr_dlls = std::env::var("VICTORY_FSR_FG_DIR").unwrap_or_default(),
+        "VIsta: frame generation and AMD's FSR 3 folder"
+    );
     for line in settings.lines().into_iter().chain(render_plan.lines()) {
         tracing::info!("{line}");
     }
