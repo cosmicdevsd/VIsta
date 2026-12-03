@@ -249,7 +249,13 @@ pub const SECTIONS: &[(&str, Sections)] = &[(
 pub const TEXTURE_SECTIONS: Sections = &[
     (
         "Size",
-        &["VICTORY_TEXTURE_SCALE", "VICTORY_LEVELS_ALL", "VICTORY_TEXTURE_SHRINK"],
+        &[
+            "VICTORY_TEXTURE_SCALE",
+            "VICTORY_SAGTS_TARGET",
+            "VICTORY_SAGTS_MISSES",
+            "VICTORY_LEVELS_ALL",
+            "VICTORY_TEXTURE_SHRINK",
+        ],
     ),
     (
         "Card memory",
@@ -289,6 +295,7 @@ const NAMED: &[(&str, &[(&str, &str)])] = &[
     (
         "VICTORY_TEXTURE_SCALE",
         &[
+            ("auto", "Auto (SAGTS)"),
             ("full", "Full"),
             ("2048", "2048"),
             ("1024", "1024"),

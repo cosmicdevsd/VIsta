@@ -63,6 +63,7 @@ mod bench;
 pub(crate) mod join;
 pub(crate) mod serial;
 pub(crate) mod reuse_full;
+pub(crate) mod sagts;
 pub(crate) mod shrink;
 mod show_whole;
 

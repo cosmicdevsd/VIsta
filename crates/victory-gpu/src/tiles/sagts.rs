@@ -1,0 +1,271 @@
+//! (VIsta) SAGTS, smooth active global texture scaling: `VICTORY_TEXTURE_SCALE=auto` (restart;
+//! needs `VICTORY_LEVELS_ON_DEMAND=1`). The texture scale is no longer one fixed cap
+//! ([`super::shrink::permanent`]) but one judged again every second from two things:
+//! - how full the card is, as `crate::resource::room_percent_now` counts it (used, plus what is
+//!   kept for render targets and card copies not made yet), against an aim of
+//!   `VICTORY_SAGTS_TARGET` percent (live, 96);
+//! - how many textures the draw passes missed in that second (held back because the card had no
+//!   room: they show nothing new until it has), against `VICTORY_SAGTS_MISSES` (live, 16).
+//!
+//! The cap moves one step at a time through [`STEPS`]: each step halves the bytes the largest
+//! level kept may have, so it falls between the menu's fixed sizes for most formats (128 tiles
+//! keeps a 4096x4096 BC1 level and drops a 4096x4096 BC7 one). Over the aim, or past the misses,
+//! it steps down (two at once when far over); after a step it waits two seconds for the card to
+//! show it, and an over-full card whose use is already falling is left to fall. Four points under
+//! the aim with no misses for three seconds in a row, it steps up again; the levels the smaller
+//! cap kept out are then uploaded again (`texture_slots_waiting`). A lowered cap reaches textures
+//! uploaded from then on; the ones already on the card go as idle eviction lets them go
+//! (`VICTORY_IDLE_EVICT_CARD`) and come back smaller.
+//!
+//! The refusal line (`VICTORY_TEXTURE_ROOM_PERCENT`) is raised to one point over the aim (at most
+//! 97) while SAGTS is on, so the card fills to the aim instead of refusing below it.
+//! Line: `SAGTS:`.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use victory_core::settings::Live;
+
+/// The caps, in 64 KiB tiles, from the most detail (0: none) to the least. One byte a texel:
+/// 4096, ~2896, 2048, ~1448, 1024, ~724, 512, ~362, 256 a side.
+pub(crate) const STEPS: [u32; 10] = [0, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+/// Where it starts: 64 tiles (2048 a side), VIsta's old fixed scale.
+const START: usize = 3;
+/// Seconds a step waits for the card to show it before the next step down.
+const HOLD: u32 = 2;
+/// Seconds of calm (four points under the aim, no misses) before a step up.
+const CALM: u32 = 3;
+/// Points under the aim that count as calm.
+const MARGIN: u64 = 4;
+/// Points over the aim (or times the misses) at which it steps down two at once.
+const FAR: u64 = 3;
+
+static TARGET: Live = Live::new("VICTORY_SAGTS_TARGET", |v| {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(96, |p| p.clamp(50, 97))
+});
+static MISSES_OK: Live = Live::new("VICTORY_SAGTS_MISSES", |v| {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(16, |n| n.min(100_000))
+});
+
+/// The step now, an index into [`STEPS`].
+static STEP: AtomicUsize = AtomicUsize::new(START);
+/// Textures missed since the last judging, and in all.
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+/// The second last judged in (from 1), the percent then, the steps taken.
+static SECOND: AtomicU64 = AtomicU64::new(0);
+static PERCENT: AtomicU64 = AtomicU64::new(0);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+static STATE: Mutex<State> = Mutex::new(State { step: START, calm: 0, hold: 0, last: 0 });
+
+/// What the judging carries from one second to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct State {
+    /// An index into [`STEPS`].
+    pub(crate) step: usize,
+    /// Calm seconds in a row.
+    pub(crate) calm: u32,
+    /// Seconds left before the next step down (unless far over).
+    pub(crate) hold: u32,
+    /// The percent of the last second.
+    pub(crate) last: u64,
+}
+
+/// `VICTORY_TEXTURE_SCALE=auto` with levels on demand, read once.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let auto = std::env::var("VICTORY_TEXTURE_SCALE").is_ok_and(|v| v.trim() == "auto");
+        let levels = std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1");
+        if auto && !levels {
+            tracing::warn!("SAGTS: VICTORY_TEXTURE_SCALE=auto needs VICTORY_LEVELS_ON_DEMAND=1; textures keep full size");
+        }
+        auto && levels
+    })
+}
+
+/// The refusal line SAGTS needs: one point over the aim, at most 97 (0 while off).
+pub(crate) fn line() -> u64 {
+    if on() { (TARGET.get() + 1).min(97) } else { 0 }
+}
+
+/// A texture a draw pass held back for want of room.
+pub(crate) fn missed() {
+    if on() {
+        MISSES.fetch_add(1, Relaxed);
+        MISSED_ALL.fetch_add(1, Relaxed);
+    }
+}
+
+/// The next state after a second at `percent` of the card with `misses` missed textures,
+/// aiming at `target` percent and at most `limit` misses.
+pub(crate) fn next(s: State, percent: u64, misses: u64, target: u64, limit: u64) -> State {
+    let falling = percent + 1 < s.last;
+    let mut s = State { last: percent, hold: s.hold.saturating_sub(1), ..s };
+    let over = percent > target;
+    let missing = misses > limit;
+    let far = percent >= target + FAR || misses > limit.max(1) * FAR;
+    if over || missing {
+        s.calm = 0;
+        // Over the aim alone and already falling: the last step is still reaching the card.
+        let settling = over && !missing && falling;
+        if far || (s.hold == 0 && !settling) {
+            let by = if far { 2 } else { 1 };
+            let step = (s.step + by).min(STEPS.len() - 1);
+            if step != s.step {
+                s.step = step;
+                s.hold = HOLD;
+            }
+        }
+    } else if percent + MARGIN <= target && misses == 0 {
+        s.calm += 1;
+        if s.calm >= CALM && s.step > 0 {
+            s.step -= 1;
+            s.calm = 0;
+            s.hold = HOLD;
+        }
+    } else {
+        // Near the aim, or a few misses: stay.
+        s.calm = 0;
+    }
+    s
+}
+
+/// One byte a texel, the side of a square level of `tiles` (0: full).
+fn side(tiles: u32) -> u32 {
+    if tiles == 0 { 0 } else { (f64::from(tiles) * 65536.0).sqrt().round() as u32 }
+}
+
+/// Judges the step again once a second.
+fn judge() {
+    let second = crate::host::now_ms() / 1000 + 1;
+    let before = SECOND.load(Relaxed);
+    if before == second || SECOND.compare_exchange(before, second, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some((percent, _line)) = crate::resource::room_percent_now() else {
+        return;
+    };
+    let misses = MISSES.swap(0, Relaxed);
+    let Ok(mut state) = STATE.try_lock() else {
+        return;
+    };
+    let (target, limit) = (TARGET.get(), MISSES_OK.get());
+    let was = state.step;
+    *state = next(*state, percent, misses, target, limit);
+    PERCENT.store(percent, Relaxed);
+    if state.step != was {
+        STEP.store(state.step, Relaxed);
+        let n = CHANGES.fetch_add(1, Relaxed) + 1;
+        if n <= 40 || n.is_power_of_two() {
+            let tiles = STEPS[state.step];
+            tracing::info!(
+                most_tiles = tiles,
+                side = side(tiles),
+                percent,
+                misses,
+                target,
+                limit,
+                changes = n,
+                "SAGTS: texture scale {} (largest level kept, one byte a texel; 0 full)",
+                if state.step > was { "down" } else { "up" }
+            );
+        }
+    }
+}
+
+/// The cap now, in tiles (0: none).
+pub(crate) fn cap() -> u32 {
+    judge();
+    STEPS[STEP.load(Relaxed)]
+}
+
+/// For the commit line.
+pub(crate) fn summary() -> Option<String> {
+    on().then(|| {
+        let tiles = STEPS[STEP.load(Relaxed)];
+        format!(
+            "SAGTS: largest level {} tiles (side {}, 0 full), {}% of the card (aim {}%), {} textures missed in all, {} steps",
+            tiles,
+            side(tiles),
+            PERCENT.load(Relaxed),
+            TARGET.get(),
+            MISSED_ALL.load(Relaxed),
+            CHANGES.load(Relaxed)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(step: usize) -> State {
+        State { step, calm: 0, hold: 0, last: 90 }
+    }
+
+    #[test]
+    fn over_the_aim_steps_down_and_waits() {
+        let s = next(at(3), 97, 0, 96, 16);
+        assert_eq!((s.step, s.hold), (4, HOLD));
+        // Still over a second later: waits for the step to reach the card.
+        let s = next(s, 97, 0, 96, 16);
+        assert_eq!(s.step, 4);
+        let s = next(s, 97, 0, 96, 16);
+        assert_eq!(s.step, 5);
+    }
+
+    #[test]
+    fn too_many_misses_steps_down_even_under_the_aim() {
+        assert_eq!(next(at(3), 80, 17, 96, 16).step, 4);
+        // A few misses: stays, does not grow.
+        let s = next(State { calm: 2, ..at(3) }, 80, 5, 96, 16);
+        assert_eq!((s.step, s.calm), (3, 0));
+    }
+
+    #[test]
+    fn far_over_steps_two_and_skips_the_wait() {
+        let s = next(at(3), 99, 0, 96, 16);
+        assert_eq!(s.step, 5);
+        assert_eq!(next(s, 99, 0, 96, 16).step, 7);
+        assert_eq!(next(at(3), 90, 49, 96, 16).step, 5);
+    }
+
+    #[test]
+    fn over_but_falling_is_left_to_fall() {
+        let s = State { last: 99, ..at(4) };
+        assert_eq!(next(s, 97, 0, 96, 16).step, 4);
+    }
+
+    #[test]
+    fn three_calm_seconds_step_up() {
+        let mut s = at(5);
+        for _ in 0..2 {
+            s = next(s, 90, 0, 96, 16);
+            assert_eq!(s.step, 5);
+        }
+        s = next(s, 90, 0, 96, 16);
+        assert_eq!((s.step, s.calm), (4, 0));
+        // Near the aim is not calm.
+        let s = next(State { calm: 2, ..at(5) }, 93, 0, 96, 16);
+        assert_eq!((s.step, s.calm), (5, 0));
+    }
+
+    #[test]
+    fn it_stays_within_the_steps() {
+        assert_eq!(next(at(STEPS.len() - 1), 100, 1000, 96, 16).step, STEPS.len() - 1);
+        let s = next(State { calm: CALM, ..at(0) }, 50, 0, 96, 16);
+        assert_eq!(s.step, 0);
+        // A limit of 0 still steps down on the first miss.
+        assert_eq!(next(at(3), 80, 1, 96, 0).step, 4);
+    }
+
+    #[test]
+    fn sides() {
+        assert_eq!(side(0), 0);
+        assert_eq!(side(256), 4096);
+        assert_eq!(side(128), 2896);
+        assert_eq!(side(64), 2048);
+        assert_eq!(side(1), 256);
+    }
+}

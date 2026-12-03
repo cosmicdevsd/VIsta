@@ -265,6 +265,9 @@ pub(crate) fn log(card: [u64; 4], private: u64, peak_private: u64) {
     if let Some(line) = crate::tiles::shrink::summary() {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::tiles::sagts::summary() {
+        tracing::info!("{line}");
+    }
     let mb = |v: u64| v >> 20;
     let (charged, limit, peak) = system_commit();
     let m = memory_status();

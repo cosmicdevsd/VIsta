@@ -4132,6 +4132,7 @@ impl State {
                         HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
                     }
                     refused += 1;
+                    crate::tiles::sagts::missed();
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -4269,6 +4270,7 @@ impl State {
                 gap.outcome(made);
                 if !made {
                     refused += 1;
+                    crate::tiles::sagts::missed();
                     if full_card_pass() {
                         host.texture_slot_held(index, write, frame + most);
                     }

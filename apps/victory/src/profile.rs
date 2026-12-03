@@ -109,7 +109,10 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // (`VICTORY_TEXTURE_SHRINK`, from VIctory-NVIDIA-8GB). The run of 1 December at Series X
     // with DLSS Quality still refused new textures 96 times (7,972 MB in use and 1,186 MB
     // kept for render targets against a line of 8,474), 19,547 of them waiting.
-    out.push(("VICTORY_TEXTURE_SCALE".to_owned(), "2048".to_owned()));
+    // (2 December) Now SAGTS (`VICTORY_TEXTURE_SCALE=auto`, `crate`'s tiles::sagts): the cap starts
+    // at 2048 and moves a half step a second to hold the card at 96 % with under 16 textures
+    // missed a second. At a fixed 512 the Series S run of 2 December still missed 38 times.
+    out.push(("VICTORY_TEXTURE_SCALE".to_owned(), "auto".to_owned()));
     out.push(("VICTORY_TEXTURE_SHRINK".to_owned(), "1".to_owned()));
     // And every large 2D texture made level by level, so those caps reach all of them: the
     // runs of 1 December had 1,626 such textures (333 MB) and 23,632 made whole (3,599 MB)
@@ -227,7 +230,7 @@ pub(crate) unsafe fn apply() -> Option<(usize, Option<String>)> {
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
     let args: Vec<String> = std::env::args().collect();
     let series_s_run = console_is_series_s(&args, std::env::var("VICTORY_CONSOLE").ok().as_deref());
-    let (mut all, why) = settings(reason.as_deref(), logical, series_s_run);
+    let (all, why) = settings(reason.as_deref(), logical, series_s_run);
     let mut set = 0;
     // AMD's DLLs from VIsta's folder unless the folder already named holds them: the run of
     // 2 December looked beside victory.exe and presented without frame generation.
@@ -378,7 +381,7 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["8"]);
         assert_eq!(value(&all, "VICTORY_FAULT_UNLOCKED"), ["1"]);
         assert_eq!(value(&all, "VICTORY_GUARD_4K"), ["1"], "fault unlocked needs the 4 KiB guards");
-        assert_eq!(value(&all, "VICTORY_TEXTURE_SCALE"), ["2048"]);
+        assert_eq!(value(&all, "VICTORY_TEXTURE_SCALE"), ["auto"]);
         assert_eq!(value(&all, "VICTORY_TEXTURE_SHRINK"), ["1"]);
         assert_eq!(value(&all, "VICTORY_LEVELS_ALL"), ["1"], "the caps reach every large texture");
         assert_eq!(value(&all, "VICTORY_LEVELS_ON_DEMAND"), ["1"], "both texture caps need levels on demand");

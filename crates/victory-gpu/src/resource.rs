@@ -2321,6 +2321,8 @@ fn room_percent() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(90, |percent| percent.clamp(50, 97))
+            // (VIsta) SAGTS fills the card to its aim, so the line sits one point over it.
+            .max(crate::tiles::sagts::line())
     })
 }
 

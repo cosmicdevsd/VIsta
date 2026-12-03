@@ -95,6 +95,15 @@ fn judge(percent_now: impl FnOnce() -> Option<(u64, u64)>) -> u32 {
 /// 4096x4096 tops of the title's largest textures, which a 10 GB card cannot hold at
 /// Series X with the rest. The cap near the line ([`cap_for`]) still shrinks further.
 pub(crate) fn permanent() -> u32 {
+    // (VIsta) `VICTORY_TEXTURE_SCALE=auto`: SAGTS judges the cap every second.
+    if super::sagts::on() {
+        return super::sagts::cap();
+    }
+    fixed()
+}
+
+/// The cap held from the first frame ([`permanent`] without SAGTS).
+fn fixed() -> u32 {
     static MOST: OnceLock<u32> = OnceLock::new();
     *MOST.get_or_init(|| {
         let levels_on_demand = std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1");
@@ -145,7 +154,12 @@ fn reactive() -> u32 {
 
 /// The level cap now (0: none): the one near the line and the permanent one, the smaller.
 pub(crate) fn cap() -> u32 {
-    tighter(reactive(), permanent())
+    // (VIsta) With SAGTS only the quarter at the line stays: under it SAGTS has the say.
+    let reactive = match reactive() {
+        HALF if super::sagts::on() => 0,
+        r => r,
+    };
+    tighter(reactive, permanent())
 }
 
 /// Whether a texture the full card refuses is made anyway (its levels then get memory up to
@@ -165,7 +179,12 @@ pub(crate) fn under_hard() -> bool {
 /// Whether the levels left waiting may be uploaded again (nothing shrunk near the line now;
 /// the permanent cap keeps its levels out for good, see [`permanent`]).
 pub(crate) fn grown() -> bool {
-    reactive() == 0
+    match reactive() {
+        0 => true,
+        // (VIsta) With SAGTS, the levels it lets back are uploaded again under the line.
+        HALF => super::sagts::on(),
+        _ => false,
+    }
 }
 
 /// New textures let through while the card was full; levels kept from their tiles.

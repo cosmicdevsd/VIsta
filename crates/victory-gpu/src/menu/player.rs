@@ -120,7 +120,7 @@ impl Item {
         match self {
             Item::RayTracing => Some("The first start after turning it on takes longer."),
             Item::VariableRefresh => Some("For G-SYNC and FreeSync screens."),
-            Item::TextureScale => Some("Smaller fits more on the card: crummier, but everything shows."),
+            Item::TextureScale => Some("Auto fits the card as you play. Smaller: crummier, but everything shows."),
             Item::FreeTextures => Some("On a full card, textures nothing has read lately make room for new ones."),
             Item::Trainer => Some("F8 opens the trainer: time, weather, vehicles and more."),
             Item::ReportKey => Some("Hold F11 (or View + RS) to save a report of the last few seconds."),
@@ -274,6 +274,7 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
         // (VIsta) FSR 3 first: DLSS frame generation needs an RTX 40 or newer.
         Item::FrameGen => vec![pair("off", "Off"), pair("fsr", "FSR 3"), pair("dlss", "DLSS (RTX 40+)")],
         Item::TextureScale => vec![
+            pair("auto", "Auto"),
             pair("full", "Full"),
             pair("2048", "2048"),
             pair("1024", "1024"),
