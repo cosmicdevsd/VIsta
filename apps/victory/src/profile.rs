@@ -138,6 +138,14 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // every one of the 479 refusals of 1 December had 978 MB of the card kept for targets
     // that never came.
     out.push(("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS".to_owned(), "20000".to_owned()));
+    // Binding is what holds the frame: the Series X run of 2 December spent about 200 ms of the
+    // title's threads a frame on draws' binds (9,000 binds, ~22 us each), the presenting thread
+    // waiting 60 to 70 ms of each ~100 ms frame; every 1,000 draws cost ~10 ms. El1xr's two
+    // same-output bind savings it leaves off, and its table time split (one line a second) to
+    // find what to rebuild next.
+    out.push(("VICTORY_BIND_FAST_HASH".to_owned(), "1".to_owned()));
+    out.push(("VICTORY_TABLE_VIEWS_ONCE".to_owned(), "1".to_owned()));
+    out.push(("VICTORY_TABLE_PROF".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
@@ -389,6 +397,9 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_CARD_BUFFERS_MB"), ["768"], "El1xr's 1536 halved, once");
         assert_eq!(value(&all, "VICTORY_IDLE_EVICT_CARD"), ["1"]);
         assert_eq!(value(&all, "VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS"), ["20000"]);
+        assert_eq!(value(&all, "VICTORY_BIND_FAST_HASH"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_TABLE_VIEWS_ONCE"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_TABLE_PROF"), ["1"]);
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
