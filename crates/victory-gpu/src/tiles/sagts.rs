@@ -10,10 +10,10 @@
 //! The cap moves one step at a time through [`STEPS`]: each step halves the bytes the largest
 //! level kept may have, so it falls between the menu's fixed sizes for most formats (128 tiles
 //! keeps a 4096x4096 BC1 level and drops a 4096x4096 BC7 one). Over the aim, or past the misses,
-//! it steps down (two at once when far over); after a step it waits two seconds for the card to
-//! show it, and an over-full card whose use is already falling is left to fall. Four points under
-//! the aim with no misses for three seconds in a row, it steps up again; the levels the smaller
-//! cap kept out are then uploaded again (`texture_slots_waiting`). A lowered cap reaches textures
+//! it steps down one step; after a step it waits six seconds for the card to show it (two when
+//! far over), and an over-full card whose use is already falling is left to fall. Eight points
+//! under the aim with no misses for ten seconds in a row, and no step down in the last 45, it
+//! steps up again; the levels the smaller cap kept out are then uploaded again (`texture_slots_waiting`). A lowered cap reaches textures
 //! uploaded from then on; the ones already on the card go as idle eviction lets them go
 //! (`VICTORY_IDLE_EVICT_CARD`) and come back smaller.
 //!
@@ -32,12 +32,18 @@ pub(crate) const STEPS: [u32; 10] = [0, 256, 128, 64, 32, 16, 8, 4, 2, 1];
 /// Where it starts: 64 tiles (2048 a side), VIsta's old fixed scale.
 const START: usize = 3;
 /// Seconds a step waits for the card to show it before the next step down.
-const HOLD: u32 = 2;
-/// Seconds of calm (four points under the aim, no misses) before a step up.
-const CALM: u32 = 3;
+const HOLD: u32 = 6;
+/// The same, far over the aim (or the misses far past the limit).
+const FAR_HOLD: u32 = 2;
+/// Seconds of calm (eight points under the aim, no misses) before a step up.
+const CALM: u32 = 10;
 /// Points under the aim that count as calm.
-const MARGIN: u64 = 4;
-/// Points over the aim (or times the misses) at which it steps down two at once.
+const MARGIN: u64 = 8;
+/// Seconds after a step down in which it does not step up. The run of 2 December stepped up
+/// at 88-92 % every 3-4 s (256 to ~2896 in 25 s); each step's levels uploaded again took the
+/// card to 97 % and it fell back to 256: 143 steps in 31 minutes.
+const COOL: u32 = 45;
+/// Points over the aim (or times the misses) at which it waits only [`FAR_HOLD`] between steps.
 const FAR: u64 = 3;
 
 static TARGET: Live = Live::new("VICTORY_SAGTS_TARGET", |v| {
@@ -56,7 +62,7 @@ static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
 static SECOND: AtomicU64 = AtomicU64::new(0);
 static PERCENT: AtomicU64 = AtomicU64::new(0);
 static CHANGES: AtomicU64 = AtomicU64::new(0);
-static STATE: Mutex<State> = Mutex::new(State { step: START, calm: 0, hold: 0, last: 0 });
+static STATE: Mutex<State> = Mutex::new(State { step: START, calm: 0, hold: 0, cool: 0, last: 0 });
 
 /// What the judging carries from one second to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +73,8 @@ pub(crate) struct State {
     pub(crate) calm: u32,
     /// Seconds left before the next step down (unless far over).
     pub(crate) hold: u32,
+    /// Seconds left before a step up may come.
+    pub(crate) cool: u32,
     /// The percent of the last second.
     pub(crate) last: u64,
 }
@@ -101,7 +109,7 @@ pub(crate) fn missed() {
 /// aiming at `target` percent and at most `limit` misses.
 pub(crate) fn next(s: State, percent: u64, misses: u64, target: u64, limit: u64) -> State {
     let falling = percent + 1 < s.last;
-    let mut s = State { last: percent, hold: s.hold.saturating_sub(1), ..s };
+    let mut s = State { last: percent, hold: s.hold.saturating_sub(1), cool: s.cool.saturating_sub(1), ..s };
     let over = percent > target;
     let missing = misses > limit;
     let far = percent >= target + FAR || misses > limit.max(1) * FAR;
@@ -109,17 +117,19 @@ pub(crate) fn next(s: State, percent: u64, misses: u64, target: u64, limit: u64)
         s.calm = 0;
         // Over the aim alone and already falling: the last step is still reaching the card.
         let settling = over && !missing && falling;
-        if far || (s.hold == 0 && !settling) {
-            let by = if far { 2 } else { 1 };
-            let step = (s.step + by).min(STEPS.len() - 1);
+        // One step at a time (the user, 2 December: slower), sooner when far over.
+        let waited = if far { s.hold <= HOLD - FAR_HOLD } else { s.hold == 0 };
+        if waited && (far || !settling) {
+            let step = (s.step + 1).min(STEPS.len() - 1);
             if step != s.step {
                 s.step = step;
                 s.hold = HOLD;
             }
+            s.cool = COOL;
         }
     } else if percent + MARGIN <= target && misses == 0 {
         s.calm += 1;
-        if s.calm >= CALM && s.step > 0 {
+        if s.calm >= CALM && s.step > 0 && s.cool == 0 {
             s.step -= 1;
             s.calm = 0;
             s.hold = HOLD;
@@ -201,17 +211,19 @@ mod tests {
     use super::*;
 
     fn at(step: usize) -> State {
-        State { step, calm: 0, hold: 0, last: 90 }
+        State { step, calm: 0, hold: 0, cool: 0, last: 90 }
     }
 
     #[test]
     fn over_the_aim_steps_down_and_waits() {
-        let s = next(at(3), 97, 0, 96, 16);
+        let mut s = next(at(3), 97, 0, 96, 16);
         assert_eq!((s.step, s.hold), (4, HOLD));
-        // Still over a second later: waits for the step to reach the card.
-        let s = next(s, 97, 0, 96, 16);
-        assert_eq!(s.step, 4);
-        let s = next(s, 97, 0, 96, 16);
+        // Still over: waits six seconds for the step to reach the card.
+        for _ in 0..HOLD - 1 {
+            s = next(s, 97, 0, 96, 16);
+            assert_eq!(s.step, 4);
+        }
+        s = next(s, 97, 0, 96, 16);
         assert_eq!(s.step, 5);
     }
 
@@ -224,11 +236,14 @@ mod tests {
     }
 
     #[test]
-    fn far_over_steps_two_and_skips_the_wait() {
+    fn far_over_steps_one_at_a_time_two_seconds_apart() {
         let s = next(at(3), 99, 0, 96, 16);
+        assert_eq!(s.step, 4);
+        let s = next(s, 99, 0, 96, 16);
+        assert_eq!(s.step, 4);
+        let s = next(s, 99, 0, 96, 16);
         assert_eq!(s.step, 5);
-        assert_eq!(next(s, 99, 0, 96, 16).step, 7);
-        assert_eq!(next(at(3), 90, 49, 96, 16).step, 5);
+        assert_eq!(next(at(3), 90, 49, 96, 16).step, 4);
     }
 
     #[test]
@@ -238,17 +253,30 @@ mod tests {
     }
 
     #[test]
-    fn three_calm_seconds_step_up() {
+    fn eight_calm_seconds_step_up() {
         let mut s = at(5);
-        for _ in 0..2 {
-            s = next(s, 90, 0, 96, 16);
+        for _ in 0..CALM - 1 {
+            s = next(s, 85, 0, 96, 16);
             assert_eq!(s.step, 5);
         }
-        s = next(s, 90, 0, 96, 16);
+        s = next(s, 85, 0, 96, 16);
         assert_eq!((s.step, s.calm), (4, 0));
-        // Near the aim is not calm.
-        let s = next(State { calm: 2, ..at(5) }, 93, 0, 96, 16);
+        // 89 % is not calm: within eight points of the aim.
+        let s = next(State { calm: CALM - 1, ..at(5) }, 89, 0, 96, 16);
         assert_eq!((s.step, s.calm), (5, 0));
+    }
+
+    #[test]
+    fn no_step_up_for_thirty_seconds_after_a_step_down() {
+        let mut s = next(at(3), 97, 0, 96, 16);
+        assert_eq!((s.step, s.cool), (4, COOL));
+        for _ in 0..COOL - 1 {
+            s = next(s, 80, 0, 96, 16);
+            assert_eq!(s.step, 4);
+        }
+        // Calm long enough, and the cool-down over: up.
+        s = next(s, 80, 0, 96, 16);
+        assert_eq!(s.step, 3);
     }
 
     #[test]

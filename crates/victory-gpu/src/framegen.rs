@@ -310,42 +310,42 @@ fn dirs() -> Vec<PathBuf> {
     out
 }
 
-/// The first of [`dirs`] that holds one of [`DLL_NAMES`], else the first of them.
-pub(crate) fn dir() -> Option<PathBuf> {
-    let all = dirs();
-    all.iter()
-        .find(|d| DLL_NAMES.iter().any(|n| d.join(n).is_file()))
-        .or(all.first())
-        .cloned()
-}
-
 fn load() -> Result<Api, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
         LoadLibraryExW,
     };
-    let dir = dir().ok_or("no VICTORY_FSR_FG_DIR")?;
-    let path = DLL_NAMES
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            let looked: Vec<String> = dirs().iter().map(|d| d.display().to_string()).collect();
-            format!("no {} in {}", DLL_NAMES.join(" or "), looked.join(", "))
-        })?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: a full path; the loader looks for its effect DLLs beside it.
-    let module = unsafe {
-        LoadLibraryExW(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
-    if module.is_null() {
-        return Err(format!("{} would not load", path.display()));
+    // (VIsta) Each folder of [`dirs`] tried by loading, not by a look first: under XSEmu on
+    // 2 December the DLLs were in `%LOCALAPPDATA%\VIsta\fsr` and the look said they were not.
+    // Why each try failed goes in the error.
+    let mut why: Vec<String> = Vec::new();
+    let mut found = None;
+    'dirs: for dir in dirs() {
+        for name in DLL_NAMES {
+            let path = dir.join(name);
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a full path; the loader looks for its effect DLLs beside it.
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            };
+            if !module.is_null() {
+                found = Some((dir.clone(), path, module));
+                break 'dirs;
+            }
+            let load_error = std::io::Error::last_os_error();
+            let look = match std::fs::metadata(&path) {
+                Ok(m) => format!("there ({} bytes)", m.len()),
+                Err(e) => format!("look: {e}"),
+            };
+            why.push(format!("{}: {load_error}; {look}", path.display()));
+        }
     }
+    let (dir, path, module) = found.ok_or_else(|| why.join(" | "))?;
     if path.file_name().is_some_and(|n| n == DLL_NAMES[0]) {
         for name in EFFECT_DLLS {
             let effect = dir.join(name);
