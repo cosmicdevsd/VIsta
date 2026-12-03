@@ -289,11 +289,34 @@ pub(crate) const DLL_NAMES: [&str; 2] =
 /// it already loaded.
 pub(crate) const EFFECT_DLLS: [&str; 1] = ["amd_fidelityfx_framegeneration_dx12.dll"];
 
-pub(crate) fn dir() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_FSR_FG_DIR")
+/// The folders looked in, in order: `VICTORY_FSR_FG_DIR`, (VIsta) `%LOCALAPPDATA%\VIsta\fsr`
+/// (also from `%USERPROFILE%`), then beside the executable.
+fn dirs() -> Vec<PathBuf> {
+    let named = std::env::var_os("VICTORY_FSR_FG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    // (VIsta) The run of 2 December under XSEmu had the DLLs in VIsta's folder and the profile's
+    // pointer to it did not reach this process: looked beside victory.exe only.
+    let vista = std::env::var_os("LOCALAPPDATA")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local")))
+        .map(|d| d.join("VIsta").join("fsr"));
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in [named, vista, beside].into_iter().flatten() {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The first of [`dirs`] that holds one of [`DLL_NAMES`], else the first of them.
+pub(crate) fn dir() -> Option<PathBuf> {
+    let all = dirs();
+    all.iter()
+        .find(|d| DLL_NAMES.iter().any(|n| d.join(n).is_file()))
+        .or(all.first())
+        .cloned()
 }
 
 fn load() -> Result<Api, String> {
@@ -307,7 +330,10 @@ fn load() -> Result<Api, String> {
         .iter()
         .map(|n| dir.join(n))
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("no {} in {}", DLL_NAMES.join(" or "), dir.display()))?;
+        .ok_or_else(|| {
+            let looked: Vec<String> = dirs().iter().map(|d| d.display().to_string()).collect();
+            format!("no {} in {}", DLL_NAMES.join(" or "), looked.join(", "))
+        })?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: a full path; the loader looks for its effect DLLs beside it.
     let module = unsafe {
