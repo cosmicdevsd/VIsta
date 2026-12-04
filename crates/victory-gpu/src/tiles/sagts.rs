@@ -52,7 +52,8 @@ const COOL: u32 = 45;
 const FAR: u64 = 3;
 
 /// `VICTORY_SAGTS_BEST` / `VICTORY_SAGTS_WORST` (live): the largest and smallest size it may
-/// pick, as [`SIZES`] names them; full and 128 (the small levels alone) when unset.
+/// pick, as [`SIZES`] names them; full and 128 (the small levels alone) when unset (the user,
+/// 3 December: keep 128, it may be needed).
 static BEST: Live = Live::new("VICTORY_SAGTS_BEST", |v| v.and_then(size_step).unwrap_or(0) as u64);
 static WORST: Live = Live::new("VICTORY_SAGTS_WORST", |v| v.and_then(size_step).unwrap_or(STEPS.len() - 1) as u64);
 

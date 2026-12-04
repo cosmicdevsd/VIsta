@@ -293,8 +293,9 @@ pub(crate) const EFFECT_DLLS: [&str; 1] = ["amd_fidelityfx_framegeneration_dx12.
 /// (also from `%USERPROFILE%`), then beside the executable.
 fn dirs() -> Vec<PathBuf> {
     let named = std::env::var_os("VICTORY_FSR_FG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-    // (VIsta) The run of 2 December under XSEmu had the DLLs in VIsta's folder and the profile's
-    // pointer to it did not reach this process: looked beside victory.exe only.
+    // (VIsta) Beside victory.exe first. `%LOCALAPPDATA%\VIsta\fsr` was made from the Claude
+    // desktop app, a packaged app: Windows kept that new folder in the app's own copy of AppData
+    // (Packages\Claude_*\LocalCache), so the game never saw it (3 December: os error 3).
     let vista = std::env::var_os("LOCALAPPDATA")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -302,7 +303,7 @@ fn dirs() -> Vec<PathBuf> {
         .map(|d| d.join("VIsta").join("fsr"));
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
     let mut out: Vec<PathBuf> = Vec::new();
-    for d in [named, vista, beside].into_iter().flatten() {
+    for d in [named, beside, vista].into_iter().flatten() {
         if !out.contains(&d) {
             out.push(d);
         }
