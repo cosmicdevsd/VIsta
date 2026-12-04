@@ -138,6 +138,16 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // every one of the 479 refusals of 1 December had 978 MB of the card kept for targets
     // that never came.
     out.push(("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS".to_owned(), "20000".to_owned()));
+    // Tables untied from their list (step 1 of reusing tables across lists and frames): a table's
+    // constant buffers viewed in the host copy of the title's memory (refreshed as the title
+    // writes it) rather than copied into upload memory of the list's own at each submission.
+    // The run of 3 December made 441,445 such views in four minutes (~24,000 copies a frame,
+    // 52 MB), and every table that held one was the list's alone. avatarmanz/VIctory-7900XTX
+    // PR #363 (in El1xr, off). With El1xr's PORT_CBV_COPY_ORDER (on with it): copies into those
+    // host copies run on the card in the title's order. TABLE_PROF (one line a second) to see
+    // what it does to the binds' time.
+    out.push(("VICTORY_PORT_CBV_COPIES".to_owned(), "1".to_owned()));
+    out.push(("VICTORY_TABLE_PROF".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
@@ -389,6 +399,7 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_CARD_BUFFERS_MB"), ["768"], "El1xr's 1536 halved, once");
         assert_eq!(value(&all, "VICTORY_IDLE_EVICT_CARD"), ["1"]);
         assert_eq!(value(&all, "VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS"), ["20000"]);
+        assert_eq!(value(&all, "VICTORY_PORT_CBV_COPIES"), ["1"]);
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);
