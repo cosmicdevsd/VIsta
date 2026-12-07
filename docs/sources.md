@@ -5,6 +5,23 @@ VIsta is El1xr + VIctory + whatever else is best, measured on the target PC: an 
 Each part taken is measured there (a run log is written for every run) and stays only if it
 helps.
 
+## Repository check (6 December 2026)
+
+Every GitHub repository named in this file, El1xr's THIRD_PARTY.md and the README (97),
+asked of GitHub's API: 54 up, 25 blocked for legal reasons (the Take-Two DMCA wave), 18
+deleted or made private. Names are as the API takes them (lower case).
+
+- **All eight of the survey's forks are up**: tolimanl/victory-hydra, crbns/victory-tapin,
+  giangero1/victory-rtx3070-8gb, gonzamen/victory-nvidia-8gb, skornuta/victory-memory-stack,
+  kylepelham/el1xr, kitty-core/kitty6, lobomfz/victory-xmem. El1xr has no commit since 1 December.
+- **cosmicdevsd/VIctory (this project's first fork) is blocked (451)** and gone from the account's
+  list; cosmicdevsd/VIsta and cosmicdevsd/VIctory-subband are up. Full bundles of VIsta and
+  VIctory (every branch) are kept outside the repositories in `C:/VIctor/backups`.
+- TrustNo1-Coder's new runner Darner (Codeberg, account made 1 December) is 404 there, the
+  account showing no repositories; XSEmu's install of it failed on 3 December.
+- Blocked (451): biskwit/victory-reloaded, brcly/tuxbox, dexnom/victory, fayberr/victory-united, fxceless/victory-fork, halfwave50/victory-macos-halfwave50, jman730/victory, joshuudev/victory-amd, loopersalty/anyxboxx, loopersalty/victory, marvisak/victory, myokex/victory-amd, pastiijay/klbf-lab, projectleonida/mandy, r0y00/xbox2windows, realblastex/flamingo, reddxd-byte/shakirared-dt, soldsawn/victory-nvidia-8gb, stellarr-studio/kelvaroq, taynangt/vice-tay, trustno1-coder/victory-nvidia, voidopcode/vilocity, xavifortes/victory-rdna, xcl-dev/xcl, xeltax/vicky.
+- Deleted or private (404): anoyarou/victory-rdna4-linux, avatarmanz/victory-7900xtx, belobug/victory-belobug-amd, cubeb/paradise-fork, dolberthi/neptune-dolberth-nvidia-8gb, doubleghosty/cool_fox, itsnotrexed/leonida, kyles98/victory-neo, naixue2233/yuk1, peppacodes/playablegames-peppa, pomxark/victory-pc-opt, readmet3xt-lab/foxhound, skornuta/victory-fork, thatrecompdev/five-star-recomp, thesmurphilicious/victorious-foxwoodhound-lite, uiliannn/vitoriabr, zm0kiemedia/neptune_vi, zslayerhq/victory-world-runtime.
+
 ## What stands between us and the goal (survey of 1 December 2026)
 
 Every public emulator in this family runs a **copy loop**: each frame, the game's changed
