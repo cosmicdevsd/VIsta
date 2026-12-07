@@ -22,6 +22,28 @@ deleted or made private. Names are as the API takes them (lower case).
 - Blocked (451): biskwit/victory-reloaded, brcly/tuxbox, dexnom/victory, fayberr/victory-united, fxceless/victory-fork, halfwave50/victory-macos-halfwave50, jman730/victory, joshuudev/victory-amd, loopersalty/anyxboxx, loopersalty/victory, marvisak/victory, myokex/victory-amd, pastiijay/klbf-lab, projectleonida/mandy, r0y00/xbox2windows, realblastex/flamingo, reddxd-byte/shakirared-dt, soldsawn/victory-nvidia-8gb, stellarr-studio/kelvaroq, taynangt/vice-tay, trustno1-coder/victory-nvidia, voidopcode/vilocity, xavifortes/victory-rdna, xcl-dev/xcl, xeltax/vicky.
 - Deleted or private (404): anoyarou/victory-rdna4-linux, avatarmanz/victory-7900xtx, belobug/victory-belobug-amd, cubeb/paradise-fork, dolberthi/neptune-dolberth-nvidia-8gb, doubleghosty/cool_fox, itsnotrexed/leonida, kyles98/victory-neo, naixue2233/yuk1, peppacodes/playablegames-peppa, pomxark/victory-pc-opt, readmet3xt-lab/foxhound, skornuta/victory-fork, thatrecompdev/five-star-recomp, thesmurphilicious/victorious-foxwoodhound-lite, uiliannn/vitoriabr, zm0kiemedia/neptune_vi, zslayerhq/victory-world-runtime.
 
+## Runners installed in XSEmu (6 December 2026)
+
+- **SandBar** (SandBar-developer/VIctory-SandBar, GPL, up; v0.3.1 installed, v0.3.2 out 5 December):
+  the continuation of trustno1's VIctory-NVIDIA. Its memory model puts the title's memory in the
+  card's memory through resizable BAR (D3D12 GPU upload heaps; Windows 11 24H2+, RTX 30+), with
+  heap hooks (descriptor heap never read back: 35 ms to 1.3 ms), no guards (22 ms to 0.1 ms of the
+  title's waits), submit frames, land in place, pool mirror. Measured by its author on an RTX 3080
+  10 GB: Series S 1280x720 26.0 fps at ~5,500 draws, card ~87 % busy; Series X DLSS Quality 1440p
+  23-24 fps. None of its switches (`VICTORY_MEMORY_MODEL`, `_CARD_POOLS`, `_HEAP_HOOKS`,
+  `_NO_GUARDS`, `_SUBMIT_FRAMES`, `_POOL_MIRROR` ...) is in VIsta. **This PC's resizable BAR is
+  off** (BAR1 256 MiB of a 10,240 MiB card): its card pools need it on.
+- **larp** (2026.12.06, GPL, source as larp-src.zip with the package; XSEmu repackaging with
+  DLSS 310.9.16, Streamline 2.14.16, FSR 2.4.0): its own runner, built on Linux. Sets an NVIDIA
+  driver profile value for larp.exe (0x001ABC0F with bit 0x40000000: a larger shader heap).
+- **larp GIMZZY 2.0.0** (6 December, on "the CNF source"): persistent descriptor-table copies
+  freed after 16 unused list resets (larp keeps tables across lists: VIsta's step 2), a fix of
+  the title's 16-bit range allocator race (crash and freeze), f16 interpolation fix, bounded
+  DirectStorage cache. Its notes: nothing measured for fps, menu only.
+- **Darner** (TrustNo1-Coder, v2026.12.01.02): installed from a "community mirror" after its
+  Codeberg page went 404; packed binary, no source here.
+- **victory-lite** ("LITE 4 GB", f702b80): for 4 GB cards; its build did not finish.
+
 ## What stands between us and the goal (survey of 1 December 2026)
 
 Every public emulator in this family runs a **copy loop**: each frame, the game's changed
