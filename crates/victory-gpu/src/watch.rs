@@ -3608,6 +3608,26 @@ fn guard_with_flags(
     .map(|(w, _)| w)
 }
 
+/// `VICTORY_NO_GUARDS=1` (off by default): view memory outside the
+/// descriptor heaps is never guarded ([`guard_with_epochs_flags`]).
+pub(crate) fn no_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NO_GUARDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `[start, end)` touches a placed shader-visible descriptor heap.
+fn in_heaps(start: usize, end: usize) -> bool {
+    #[cfg(windows)]
+    {
+        crate::descriptor::in_shader_heap(start, end - start)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (start, end);
+        false
+    }
+}
+
 fn guard_with_epochs(start: usize, end: usize) -> Option<(Vec<usize>, Vec<(usize, usize, u64)>)> {
     guard_with_epochs_flags(
         start,
@@ -3633,6 +3653,16 @@ fn guard_with_epochs_flags(
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask = *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
+    // (SandBar b64e86f2) `VICTORY_NO_GUARDS=1`: no view memory but the
+    // placed shader-visible descriptor heaps is made read-only, so no title
+    // thread waits on the guards' lock, takes a write fault or changes a
+    // protection there. What is written is known only as its writers tell it
+    // ([`writing`]: xmem's physical writes, DirectStorage, our landings): the
+    // console's rule, the title's writes looked for at submission. The heaps
+    // keep theirs (without, SandBar's frame broke).
+    if no_guards() && !in_heaps(start, end) {
+        return Some((Vec::new(), Vec::new()));
+    }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let pre = guard_split::start();
     if pre.is_some() {

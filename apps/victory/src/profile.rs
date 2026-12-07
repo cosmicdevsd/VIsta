@@ -148,6 +148,10 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // what it does to the binds' time.
     out.push(("VICTORY_PORT_CBV_COPIES".to_owned(), "1".to_owned()));
     out.push(("VICTORY_TABLE_PROF".to_owned(), "1".to_owned()));
+    // (6 December, SandBar b64e86f2) No guards outside the descriptor heaps: the run of
+    // 2 December had ~2,900 write faults a frame on the title's threads (SandBar measured
+    // 10 ms for 439, and 22 ms of the title's waits gone). Menu: Memory > No guards.
+    out.push(("VICTORY_NO_GUARDS".to_owned(), "1".to_owned()));
     if logical < 32 {
         out.push(("VICTORY_WIDE_THREADS".to_owned(), (logical / 2).clamp(2, 16).to_string()));
     }
@@ -400,6 +404,7 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_IDLE_EVICT_CARD"), ["1"]);
         assert_eq!(value(&all, "VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS"), ["20000"]);
         assert_eq!(value(&all, "VICTORY_PORT_CBV_COPIES"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_NO_GUARDS"), ["1"]);
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
         assert_eq!(value(&all, "VICTORY_WIDE_THREADS"), ["16"]);

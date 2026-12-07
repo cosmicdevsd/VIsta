@@ -265,6 +265,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_NEXT_START_AGE", "Old views in a reused pool stop capping a newer texture's levels."),
     ("VICTORY_NEXT_START_REQUEUE", "Uploads a capped texture again once the view inside it goes."),
     ("VICTORY_NORM_NEAREST", "Normalized buffer values load as the nearest float, as on the console."),
+    ("VICTORY_NO_GUARDS", "No write faults on the game's threads; off if something looks stale."),
     ("VICTORY_NULL_COPY", "Null views are copied from prebuilt ones, not made each time."),
     ("VICTORY_OCEAN_BACK_TILED", "Copies tiled mode-27 ocean height maps back into game memory."),
     ("VICTORY_OVERLAY_SPLIT", "The overlay adds CPU vs GPU ms, render size, upscaler and low commit."),
