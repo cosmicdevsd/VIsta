@@ -9,6 +9,15 @@
 //! (VIctory's own functions from its PDB, system DLLs by export, title code
 //! as a bare address) and logs the most frequent ones.
 //!
+//! (7 December) `VICTORY_HITCH_STACKS_BIND=1` (with `VICTORY_HITCH_STACKS=1`): every
+//! [`BIND_EVERY_MS`] ms each thread inside a binding span (`Phase::Bind`: a draw or dispatch
+//! bound as the title records its list) is sampled, late frame or not, and every
+//! [`BIND_SAMPLES`] samples the functions they stood in are logged: by the innermost frame
+//! (self) and by every function on the stack (inclusive). Binding took ~235 ms a frame of
+//! the title's threads (half of what they ran) on 7 December, spread over parts the
+//! table profile times only coarsely, and no profiler that needs administrator rights runs
+//! on this PC.
+//!
 //! `VICTORY_HITCH_STACKS_TITLE=1` (with `VICTORY_HITCH_STACKS=1`) also
 //! samples the title's thread that calls the present at every look, late
 //! or not, and every [`TITLE_SAMPLES`] samples logs where it stood most
@@ -48,6 +57,17 @@ const THREADS: usize = 128;
 const TITLE_SAMPLES: usize = 2000;
 /// Innermost frames a title sample is grouped by.
 const TITLE_KEY_FRAMES: usize = 6;
+/// Binding threads are sampled this often with `VICTORY_HITCH_STACKS_BIND=1`.
+const BIND_EVERY_MS: u64 = 2;
+/// Samples of binding threads per report.
+const BIND_SAMPLES: usize = 20_000;
+/// Functions named per report, self and inclusive.
+const BIND_TOP: usize = 30;
+
+fn bind_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var("VICTORY_HITCH_STACKS_BIND").is_ok_and(|v| v == "1"))
+}
 
 fn title_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -249,8 +269,33 @@ fn sampler() {
     let mut handles = Handles(std::collections::HashMap::new());
     let me = super::thread_id();
     let mut title: Vec<[u64; DEPTH]> = Vec::with_capacity(TITLE_SAMPLES);
+    let mut bind: Vec<[u64; DEPTH]> = Vec::new();
+    let mut bind_reports = 0u32;
     loop {
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(if bind_enabled() { BIND_EVERY_MS } else { 5 }));
+        if bind_enabled() {
+            let known = (KNOWN_TAKEN.load(Ordering::Relaxed) as usize).min(THREADS);
+            for k in &KNOWN[..known] {
+                let id = k.id.load(Ordering::Relaxed);
+                if id == 0
+                    || id == me
+                    || k.since_ms.load(Ordering::Relaxed) == 0
+                    || k.phase.load(Ordering::Relaxed) != super::Phase::Bind as u32
+                {
+                    continue;
+                }
+                if let Some(h) = handles.get(id) {
+                    let low = k.stack[0].load(Ordering::Relaxed) as usize;
+                    let high = k.stack[1].load(Ordering::Relaxed) as usize;
+                    bind.push(sample(h, low, high));
+                }
+            }
+            if bind.len() >= BIND_SAMPLES {
+                bind_reports += 1;
+                report_bind(&symbols, bind_reports, &bind);
+                bind.clear();
+            }
+        }
         let ended = std::mem::take(&mut SHARED.lock().unwrap_or_else(|e| e.into_inner()).ended);
         for (frame, frame_us, samples) in ended {
             report(&symbols, frame, frame_us, &samples);
@@ -488,6 +533,45 @@ fn report_title(symbols: &Symbols, samples: &[[u64; DEPTH]]) {
             key.join(" <- ")
         );
     }
+}
+
+/// Logs where binding threads stood in `samples`: the innermost named frame (self) and every
+/// function on the stack, each once a sample (inclusive), as a share of the samples.
+fn report_bind(symbols: &Symbols, report: u32, samples: &[[u64; DEPTH]]) {
+    use std::collections::{HashMap, HashSet};
+    let mut names: HashMap<u64, String> = HashMap::new();
+    let mut own: HashMap<String, usize> = HashMap::new();
+    let mut all: HashMap<String, usize> = HashMap::new();
+    for frames in samples {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut first = true;
+        for &pc in frames.iter().take_while(|&&pc| pc != 0) {
+            let n = names.entry(pc).or_insert_with(|| symbols.name(pc)).clone();
+            if first {
+                *own.entry(n.clone()).or_default() += 1;
+                first = false;
+            }
+            if seen.insert(n.clone()) {
+                *all.entry(n).or_default() += 1;
+            }
+        }
+    }
+    let total = samples.len() as f64;
+    let top = |m: HashMap<String, usize>| {
+        let mut v: Vec<(String, usize)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(BIND_TOP);
+        v.iter()
+            .map(|(n, c)| format!("{:.1}% {n}", *c as f64 * 100.0 / total))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    tracing::info!(
+        "bind stacks {report} ({} samples of threads binding, VICTORY_HITCH_STACKS_BIND=1): self: {}",
+        samples.len(),
+        top(own)
+    );
+    tracing::info!("bind stacks {report} inclusive: {}", top(all));
 }
 
 /// Logs the most frequent stacks of a late frame: the presenting
