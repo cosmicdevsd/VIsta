@@ -144,10 +144,18 @@ pub(crate) fn vista(logical: usize) -> Vec<(String, String)> {
     // The run of 3 December made 441,445 such views in four minutes (~24,000 copies a frame,
     // 52 MB), and every table that held one was the list's alone. avatarmanz/VIctory-7900XTX
     // PR #363 (in El1xr, off). With El1xr's PORT_CBV_COPY_ORDER (on with it): copies into those
-    // host copies run on the card in the title's order. TABLE_PROF (one line a second) to see
-    // what it does to the binds' time.
+    // host copies run on the card in the title's order.
     out.push(("VICTORY_PORT_CBV_COPIES".to_owned(), "1".to_owned()));
-    out.push(("VICTORY_TABLE_PROF".to_owned(), "1".to_owned()));
+    // (7 December) Binding untimed: the stack samples of binding threads (VICTORY_HITCH_STACKS_BIND)
+    // found ~20% of binding's time in reading the clock (Instant::now inclusive; ~1 M reads a
+    // frame), nearly all of it the table profile's per-slot parts (VICTORY_TABLE_PROF, set here
+    // since 3 December) and El1xr's bind split (four laps a bind, on unless 0). Both are
+    // measurements; set them in the settings file for a measuring run.
+    out.push(("VICTORY_BIND_SPLIT".to_owned(), "0".to_owned()));
+    // The same samples: SipHash in the maps a bind asks (`hash_one`, `sip::write`,
+    // `HashMap::insert`) ~13% of binding's own time. El1xr's multiply-rotate hash for them
+    // (bind_hash.rs, off in El1xr): only the hash changes, not what the maps hold.
+    out.push(("VICTORY_BIND_FAST_HASH".to_owned(), "1".to_owned()));
     // VICTORY_NO_GUARDS (SandBar b64e86f2) is not set here: on this PC on 6 December it
     // left characters' skinned models as long spikes (their CPU writes went unseen) and ran
     // no faster, so it stays off; Memory > No guards still turns it on.
@@ -403,6 +411,9 @@ mod tests {
         assert_eq!(value(&all, "VICTORY_IDLE_EVICT_CARD"), ["1"]);
         assert_eq!(value(&all, "VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS"), ["20000"]);
         assert_eq!(value(&all, "VICTORY_PORT_CBV_COPIES"), ["1"]);
+        assert_eq!(value(&all, "VICTORY_BIND_SPLIT"), ["0"], "binding untimed");
+        assert_eq!(value(&all, "VICTORY_BIND_FAST_HASH"), ["1"]);
+        assert!(value(&all, "VICTORY_TABLE_PROF").is_empty(), "the table profile is a measurement");
         assert!(value(&all, "VICTORY_NO_GUARDS").is_empty(), "no guards stays off");
         // Its own test PC (32) keeps El1xr's value.
         let (all, _) = settings(None, 32, false);
