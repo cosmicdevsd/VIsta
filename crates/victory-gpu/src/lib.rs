@@ -202,6 +202,7 @@ mod overlay;
 mod overlay_split;
 #[cfg(windows)]
 mod pacing;
+mod ab;
 #[cfg(windows)]
 mod pixels;
 #[cfg(windows)]

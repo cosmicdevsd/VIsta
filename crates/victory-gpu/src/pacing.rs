@@ -233,6 +233,7 @@ static WINDOW_STATE: Mutex<Option<Window>> = Mutex::new(None);
 /// `VICTORY_PRESENT_BESIDE=1` the hold and the Present run on `victory-present`
 /// (`crate::present_beside`) behind the send thread's jobs handed over so far.
 pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
+    crate::ab::tick();
     if crate::camera::on() {
         crate::camera::frame_end(|at, out| crate::host::read_into(at as *const u8, out));
     }
