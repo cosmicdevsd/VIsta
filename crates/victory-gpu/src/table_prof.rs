@@ -48,8 +48,20 @@ pub(crate) enum P {
     Title,
     /// Waiting to acquire the descriptor lookup lock's read side.
     LockWait,
+    /// (7 December) Constant buffer views of made tables (`shadow::find`, the raw view, the
+    /// refresh asked for), and the fast path's pending fills.
+    Cbv,
+    /// The made table's dynamic slots taken (`alloc_dynamic`), before the table's own timer.
+    Alloc,
+    /// Whether a texture read for the first time waits for the prepare threads
+    /// (`table_defer::wait`).
+    Defer,
+    /// The title's own slot stamped a table's (`table_slot`), every slot of a made table.
+    Slot,
+    /// After the slots: the null runs, the memo's batched copies, and the notes kept of the table.
+    Tail,
 }
-const PARTS: usize = 8;
+const PARTS: usize = 13;
 /// Nanoseconds per part, then counts of the three table kinds and of lock acquisitions.
 static NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -114,6 +126,22 @@ pub(crate) fn part(p: P, began: Option<Instant>) {
     }
 }
 
+/// Adds the time from its making to its drop to a part: for a part left by `continue`.
+pub(crate) struct Lap(P, Option<Instant>);
+
+/// A [`Lap`] of part `p` from now (nothing timed without the switch).
+#[inline]
+pub(crate) fn lap(p: P) -> Lap {
+    Lap(p, now())
+}
+
+impl Drop for Lap {
+    #[inline]
+    fn drop(&mut self) {
+        part(self.0, self.1);
+    }
+}
+
 /// `read` (taking the lookup lock's read side), timed with the switch.
 #[inline]
 pub(crate) fn timed_read<T>(read: impl FnOnce() -> T) -> T {
@@ -158,9 +186,9 @@ fn text(ms: &[f64; PARTS], n: &[f64; 4], slow: &[f64; 2], floor: f64) -> String 
          of the last two: view lookups {:.1} ms, view making {:.1} ms, readiness checks {:.1} ms, \
          the title's own slots {:.1} ms; descriptor lookup lock (all threads): {:.0} read acquisitions, \
          {:.2} ms timed ({:.0} ns each against a floor of {:.0} ns, the clock and an uncontended take), \
-         {:.2} ms above the floor, {:.0} over 1 us ({:.2} ms)",
+         {:.2} ms above the floor, {:.0} over 1 us ({:.2} ms); of the made tables also: constant buffer views {:.1} ms, slots taken {:.1} ms (before the table's own time), first-read waits {:.1} ms, title slots stamped {:.1} ms, nulls, batched copies and notes {:.1} ms",
         n[0], ms[0], n[1], ms[1], n[2], ms[2], ms[3], ms[4], ms[5], ms[6], n[3], ms[7], each, floor,
-        above, slow[0], slow[1]
+        above, slow[0], slow[1], ms[8], ms[9], ms[10], ms[11], ms[12]
     )
 }
 
@@ -190,7 +218,7 @@ mod tests {
 
     #[test]
     fn the_line_names_each_part() {
-        let ms = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 5.9];
+        let ms = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 5.9, 8.0, 9.0, 10.0, 11.0, 12.0];
         let n = [10.0, 20.0, 30.0, 165_000.0];
         assert_eq!(
             text(&ms, &n, &[100.0, 0.4], 30.0),
@@ -198,7 +226,7 @@ mod tests {
              of the last two: view lookups 4.0 ms, view making 5.0 ms, readiness checks 6.0 ms, \
              the title's own slots 7.0 ms; descriptor lookup lock (all threads): 165000 read acquisitions, \
              5.90 ms timed (36 ns each against a floor of 30 ns, the clock and an uncontended take), \
-             0.95 ms above the floor, 100 over 1 us (0.40 ms)"
+             0.95 ms above the floor, 100 over 1 us (0.40 ms); of the made tables also: constant buffer views 8.0 ms, slots taken 9.0 ms (before the table's own time), first-read waits 10.0 ms, title slots stamped 11.0 ms, nulls, batched copies and notes 12.0 ms"
         );
     }
 

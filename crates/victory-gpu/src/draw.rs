@@ -5536,8 +5536,10 @@ impl State {
                 // SAFETY: as for `look`.
                 unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
-            let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
-            else {
+            let alloc_lap = crate::table_prof::lap(crate::table_prof::P::Alloc);
+            let first = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n);
+            drop(alloc_lap);
+            let Some(first) = first else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -5579,6 +5581,7 @@ impl State {
                 // The title's own slot is a table's, whatever it holds
                 // (`VICTORY_TABLED_ALL`).
                 if let Some(title) = title_first {
+                    let _lap = crate::table_prof::lap(crate::table_prof::P::Slot);
                     host.table_slot(title + k);
                 }
                 let looked = crate::table_prof::now();
@@ -5607,6 +5610,7 @@ impl State {
                         }
                     }
                     Some(View::Constant(address, size)) => {
+                        let _lap = crate::table_prof::lap(crate::table_prof::P::Cbv);
                         if cbv_fast_on {
                             crate::table_cbv_fast::bind_table_cbv(
                                 self.recording,
@@ -5717,13 +5721,16 @@ impl State {
                     Some(view) => {
                         // (worldstream) A texture read for the first time is made ready on
                         // the prepare threads; the slot reads nothing until then.
-                        if crate::table_defer::wait(
+                        let defer_lap = crate::table_prof::lap(crate::table_prof::P::Defer);
+                        let waits = crate::table_defer::wait(
                             &view,
                             entry.map(|u| u.kind).or_else(|| {
                                 selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                             }),
                             title_first.map(|t| t + k),
-                        ) {
+                        );
+                        drop(defer_lap);
+                        if waits {
                             host.make_null_for(index, &view);
                             plain = false;
                             deferred = true;
@@ -5830,10 +5837,12 @@ impl State {
                     }
                 }
             }
+            let tail_lap = crate::table_prof::lap(crate::table_prof::P::Tail);
             if null_run_len > 0 {
                 host.make_null_dynamic_run(null_run_start, null_run_len);
             }
             if cbv_fast_on {
+                let _lap = crate::table_prof::lap(crate::table_prof::P::Cbv);
                 pending_cbv_fills.flush(list);
                 crate::port_cbv::copied_many(cbv_copied_unshadowed);
             }
@@ -5863,6 +5872,7 @@ impl State {
             } else {
                 self.ready_tables.remove(&key);
             }
+            drop(tail_lap);
             crate::table_prof::done(crate::table_prof::P::Made, prof);
             made.push((slot, first * 32));
         }
