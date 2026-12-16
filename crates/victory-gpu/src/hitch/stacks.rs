@@ -572,6 +572,67 @@ fn report_bind(symbols: &Symbols, report: u32, samples: &[[u64; DEPTH]]) {
         top(own)
     );
     tracing::info!("bind stacks {report} inclusive: {}", top(all));
+    let mut chains: HashMap<String, usize> = HashMap::new();
+    for frames in samples {
+        let key = bind_chain(frames.iter().take_while(|&&pc| pc != 0).map(|&pc| {
+            names.entry(pc).or_insert_with(|| symbols.name(pc)).clone()
+        }));
+        *chains.entry(key).or_default() += 1;
+    }
+    let mut v: Vec<(String, usize)> = chains.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.truncate(CHAIN_TOP);
+    tracing::info!(
+        "bind stacks {report} chains: {}",
+        v.iter()
+            .map(|(k, c)| format!("{:.1}% {k}", *c as f64 * 100.0 / total))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+}
+
+/// Chains shown per binding report.
+const CHAIN_TOP: usize = 25;
+/// Our frames kept in a chain after the native ones.
+const CHAIN_OURS: usize = 4;
+
+/// A sample's chain, innermost first: native frames (the driver, D3D12, the runtime, without
+/// `::` in their names) folded into one `[native: first]`, then up to [`CHAIN_OURS`] of ours,
+/// repeats dropped. Which of our calls lands in the driver, or in a map insert, and from where.
+fn bind_chain(names: impl Iterator<Item = String>) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(CHAIN_OURS + 1);
+    let mut native: Option<String> = None;
+    let mut ours = 0;
+    for n in names {
+        if !n.contains("::") {
+            if ours == 0 && native.is_none() {
+                native = Some(n);
+            }
+            if ours == 0 {
+                continue;
+            }
+            break;
+        }
+        if out.last() == Some(&n) {
+            continue;
+        }
+        if ours == 0
+            && let Some(first) = native.take()
+        {
+            out.push(format!("[native: {first}]"));
+        }
+        out.push(n);
+        ours += 1;
+        if ours == CHAIN_OURS {
+            break;
+        }
+    }
+    if out.is_empty()
+        && let Some(first) = native
+    {
+        out.push(format!("[native: {first}]"));
+    }
+    out.join(" <- ")
 }
 
 /// Logs the most frequent stacks of a late frame: the presenting
@@ -622,6 +683,18 @@ fn report(symbols: &Symbols, frame: u64, frame_us: u64, samples: &[Sample]) {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::CloseHandle;
+
+    #[test]
+    fn a_chain_folds_native_frames_and_keeps_four_of_ours() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let chain = bind_chain(
+            s(&["NVAPI_Thunk", "OpenAdapter10", "d3d12::Create", "d3d12::Create", "a::b", "c::d", "e::f", "g::h", "i::j"])
+                .into_iter(),
+        );
+        assert_eq!(chain, "[native: NVAPI_Thunk] <- d3d12::Create <- a::b <- c::d <- e::f");
+        assert_eq!(bind_chain(s(&["x::y", "RtlUserThreadStart", "z::w"]).into_iter()), "x::y");
+        assert_eq!(bind_chain(s(&["ZwWait", "Rtl"]).into_iter()), "[native: ZwWait]");
+    }
 
     #[test]
     fn a_thread_keeps_one_entry() {
