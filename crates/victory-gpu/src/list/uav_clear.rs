@@ -19,7 +19,10 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     slots
 }
 
-extern "system" fn clear<const FLOAT: bool>(
+/// Bytes of the title's CPU view a clear reads.
+pub(super) const VIEW_BYTES: usize = 12;
+
+pub(super) extern "system" fn clear<const FLOAT: bool>(
     this: This,
     gpu: u64,
     cpu: u64,
@@ -38,7 +41,7 @@ extern "system" fn clear<const FLOAT: bool>(
         if resource.is_null() || count != 0 && rects.is_null() {
             return;
         }
-        let mut words = [0; 12];
+        let mut words = [0; VIEW_BYTES];
         if !crate::host::read_into(cpu as *const u8, &mut words) {
             return;
         }

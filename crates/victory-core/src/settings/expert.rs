@@ -5,6 +5,9 @@
 use super::Apply;
 
 pub(super) const EXPERT: &[(&str, Apply)] = &[
+    ("VICTORY_AB_LIVE", Apply::Restart),
+    ("VICTORY_AB_SECONDS", Apply::Restart),
+    ("VICTORY_AB_WAIT", Apply::Restart),
     ("VICTORY_AGILITY_SDK", Apply::Restart),
     ("VICTORY_ALIAS_COMPATIBLE", Apply::Restart),
     ("VICTORY_ALIAS_COPY", Apply::Restart),
@@ -199,6 +202,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_HEAP_TEXTURES", Apply::Restart),
     ("VICTORY_HEAP_TEXTURES_MS", Apply::Live),
     ("VICTORY_HITCH_MS", Apply::Live),
+    ("VICTORY_HITCH_STACKS_BIND", Apply::Restart),
     ("VICTORY_HITCH_STACKS_TITLE", Apply::Restart),
     ("VICTORY_HOLES_ONCE", Apply::Restart),
     ("VICTORY_HOST_MAX_WAVE", Apply::Restart),
@@ -443,6 +447,8 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TEXTURE_RECHECK_MS", Apply::Live),
     ("VICTORY_TEXTURE_STAGE_MS", Apply::Live),
     ("VICTORY_TEXTURE_SWEEP", Apply::Restart),
+    ("VICTORY_THIN_BAKE", Apply::Restart),
+    ("VICTORY_THIN_COALESCE", Apply::Restart),
     ("VICTORY_TILES_TEST_CARD", Apply::Restart),
     ("VICTORY_TITLE_COPY_PLAIN", Apply::Restart),
     ("VICTORY_TITLE_HEAP_EXTRA_ARENA0_MB", Apply::Restart),

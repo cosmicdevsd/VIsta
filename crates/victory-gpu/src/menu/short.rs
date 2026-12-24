@@ -409,6 +409,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_SCALE", "Largest size textures show at; Auto fits the card as you play."),
     ("VICTORY_TEXTURE_SHRINK", "On a full card new textures get their small levels: blurred, not black."),
     ("VICTORY_TEX_EARLY", "Starts texture checks as soon as they are reached, on helper threads."),
+    ("VICTORY_THIN", "Binds draws on helper threads while the game goes on (experimental)."),
+    ("VICTORY_THIN_THREADS", "How many threads translate the written-down calls."),
     ("VICTORY_THROUGH_UNLOCKED", "Makes alias copy buffers outside their table's lock."),
     ("VICTORY_TILES_AHEAD", "Gives streamed textures card memory ahead, off the submitting thread."),
     ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),

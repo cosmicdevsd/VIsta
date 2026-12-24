@@ -15,6 +15,8 @@ use std::mem::offset_of;
 #[cfg(windows)]
 mod barrier_dedup;
 #[cfg(windows)]
+pub(crate) mod thin;
+#[cfg(windows)]
 pub(crate) mod uav_clear;
 
 use crate::object::{
@@ -153,6 +155,10 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// The recording being written, for a list whose calls are written down
+    /// ([`thin`]; it has no `host`).
+    #[cfg(windows)]
+    thin: thin::Front,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -207,7 +213,39 @@ pub(crate) fn is_list(this: This) -> bool {
     }
     // SAFETY: a title object's first word is its table; only read.
     let table = unsafe { (*this).table() };
-    table == list_functions(false).0.as_ptr() || table == list_functions(true).0.as_ptr()
+    [false, true].iter().any(|&newer| {
+        table == list_functions(newer).0.as_ptr() || table == thin_functions(newer).0.as_ptr()
+    })
+}
+
+/// Work of ours at a place in a title list (an upscale in place of the
+/// title's, an acceleration structure's build), given the host list and the
+/// draw state there. It sets the title's state again itself.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+
+/// Runs `work` at this place of title list `this`: now, or with `VICTORY_THIN=1`
+/// when the list's calls before it are translated. False if the list records nowhere.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if !is_list(this) {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    if host_list(this).is_none() {
+        return false;
+    }
+    run_external(this, work);
+    true
+}
+
+/// [`external`]'s work on the list that records `this`'s calls.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state(this, |host, state| work(host, state));
 }
 
 /// Runs `f` with the host list behind `this` and the draw state the title
@@ -217,7 +255,12 @@ pub(crate) fn with_host(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) -> bool {
-    if !is_list(this) || host_list(this).is_none() {
+    if !is_list(this) {
+        return false;
+    }
+    // (`VICTORY_THIN=1`) What the title recorded so far is translated first.
+    let this = thin::caught_up(this);
+    if host_list(this).is_none() {
         return false;
     }
     with_state(this, f);
@@ -705,8 +748,26 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    if thin::on() {
+        let mut list = boxed(kind, std::ptr::null(), true);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+/// A list; with `thin` one whose calls are written down (it has no host list).
+fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    #[cfg(windows)]
+    let functions = if thin { thin_functions(crate::device::newer()) } else { list_functions(crate::device::newer()) };
+    #[cfg(not(windows))]
+    let functions = {
+        let _ = thin;
+        list_functions(crate::device::newer())
+    };
     let list = Box::new(List {
-        object: Object::new(list_functions(crate::device::newer())),
+        object: Object::new(functions),
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -716,7 +777,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -733,10 +794,12 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        thin: Default::default(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+    list
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1945,27 +2008,12 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some((block, at)) = upload_block(size, alignment) else {
         return std::ptr::null_mut();
     };
-    if this.is_null() || !align.is_power_of_two() {
-        return std::ptr::null_mut();
-    }
-    // (lowmem #463) Null, as for a bad request, when the heap has no block
-    // that large: `vec!` ended the process.
-    let mut block = Vec::new();
-    if block.try_reserve_exact(len).is_err() {
-        tracing::warn!(size, alignment, "list upload memory refused: the heap has no block that large");
-        return std::ptr::null_mut();
-    }
-    block.resize(len, 0);
-    let start = block.as_mut_ptr();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
-    let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
@@ -1974,6 +2022,27 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
         .unwrap_or_else(|e| e.into_inner())
         .push(block);
     at
+}
+
+/// [`allocate_upload`]'s memory, and where in it the `size` bytes begin.
+fn upload_block(size: u64, alignment: u64) -> Option<(Vec<u8>, *mut u8)> {
+    let align = usize::try_from(alignment).unwrap_or(0).max(16);
+    let len = usize::try_from(size).ok()?.checked_add(align)?;
+    if !align.is_power_of_two() {
+        return None;
+    }
+    // (lowmem #463) Null, as for a bad request, when the heap has no block
+    // that large: `vec!` ended the process.
+    let mut block = Vec::new();
+    if block.try_reserve_exact(len).is_err() {
+        tracing::warn!(size, alignment, "list upload memory refused: the heap has no block that large");
+        return None;
+    }
+    block.resize(len, 0);
+    let start = block.as_mut_ptr();
+    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
+    let at = unsafe { start.add(start.align_offset(align)) };
+    Some((block, at))
 }
 
 /// Newer lists' slot 142 (`0x470`) `OMSetSampleMaskX(mask)`: 16 sample bits per pixel of a
@@ -2574,6 +2643,14 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if groups_wait(count, groups) {
+        group_wait(this, count);
+    }
+}
+
+/// Whether the title's `count` barrier groups are recorded as a wait: all that is
+/// read of them, done at the title's call.
+fn groups_wait(count: u32, groups: *const u8) -> bool {
     if count > 0 && crate::gpu_audit::on() {
         // SAFETY: the title passes `count` barrier groups.
         unsafe { crate::gpu_audit::note_barrier_groups(count, groups) };
@@ -2583,14 +2660,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
-            return;
+            return false;
         }
     }
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-        && !crate::barrier_skip::skip(count, groups)
-    {
+    let wait = count > 0 && !crate::barrier_skip::skip(count, groups);
+    #[cfg(not(windows))]
+    let wait = {
+        let _ = groups;
+        count > 0
+    };
+    wait
+}
+
+/// One barrier on every shader write, for the title's `count` barrier groups.
+fn group_wait(this: This, count: u32) {
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::list_op("barrier groups", list as *const crate::host::HostList as usize, u64::from(count));
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2606,7 +2692,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count, groups);
+    let _ = this;
+    let _ = count;
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2825,13 +2912,34 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
+/// Whether the console's UAV clears are recorded (`VICTORY_CONSOLE_UAV_CLEAR=0`: not).
+#[cfg(windows)]
+fn clears() -> bool {
+    static CLEARS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").is_none_or(|v| v != "0")
+    });
+    *CLEARS
+}
+
+/// The tables of lists whose calls are written down ([`thin`]).
+#[cfg(windows)]
+fn thin_functions(newer: bool) -> &'static Table<160> {
+    static OLD: Table<160> = Table(thin::table(false, true));
+    static NEW: Table<160> = Table(thin::table(true, true));
+    static OLD_PLAIN: Table<160> = Table(thin::table(false, false));
+    static NEW_PLAIN: Table<160> = Table(thin::table(true, false));
+    match (newer, clears()) {
+        (false, true) => &OLD,
+        (true, true) => &NEW,
+        (false, false) => &OLD_PLAIN,
+        (true, false) => &NEW_PLAIN,
+    }
+}
+
 fn list_functions(newer: bool) -> &'static Table<160> {
     #[cfg(windows)]
     {
-        static CLEARS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").is_none_or(|v| v != "0")
-        });
-        if *CLEARS {
+        if clears() {
             static OLD: Table<160> = Table(uav_clear::table(false));
             static NEW: Table<160> = Table(uav_clear::table(true));
             return if newer { &NEW } else { &OLD };

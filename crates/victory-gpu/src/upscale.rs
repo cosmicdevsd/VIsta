@@ -159,9 +159,6 @@ pub fn dlss_dll_present(dir: &Path) -> bool {
 pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
     use crate::object::This;
 
-    const SHADER_READ: u32 = 0x40;
-    const UNORDERED: u32 = 0x8;
-
     let this: This = this.cast();
     if this.is_null() || up.colour == 0 || up.output == 0 {
         return false;
@@ -172,88 +169,115 @@ pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
         return false;
     }
 
-    let mut done = false;
-    let recorded = crate::list::with_host(this, |list, state| {
-        let (Some(to), Some(from), Some(host)) = (
-            crate::resource::host_resource(output),
-            crate::resource::host_resource(colour),
-            crate::host::host(),
-        ) else {
-            return;
-        };
-        if crate::texture::title_written(from) {
-            crate::texture::upload(list, colour, from);
+    // (`VICTORY_THIN=1`) At its place in the list, when the list is translated: whether it
+    // could be recorded is known only then.
+    if crate::list::thin::on() {
+        if crate::resource::host_resource(colour).is_none() || crate::resource::host_resource(output).is_none() {
+            return false;
         }
-        list.twin_use(colour, false, false);
-        crate::list::ensure_state(list, colour, SHADER_READ);
-        crate::list::ensure_state(list, output, UNORDERED);
+        let up = *up;
+        return crate::list::external(this, Box::new(move |list, state| {
+            if !record(list, state, &up) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("an upscale could not be recorded when its list was translated (VICTORY_THIN=1)"));
+            }
+        }));
+    }
+    let mut done = false;
+    let recorded = crate::list::with_host(this, |list, state| done = record(list, state, up));
+    recorded && done
+}
 
-        let input = |addr: u64| {
-            if addr == 0 {
-                return None;
-            }
-            let r: This = addr as This;
-            if !crate::resource::is_texture(r) {
-                return None;
-            }
-            let host_tex = crate::resource::host_resource(r)?;
-            if crate::texture::title_written(host_tex) {
-                crate::texture::upload(list, r, host_tex);
-            }
-            list.twin_use(r, false, false);
-            crate::list::ensure_state(list, r, SHADER_READ);
-            Some(host_tex)
+/// [`upscale`] into the host list: whether it was recorded.
+#[cfg(windows)]
+fn record(list: &crate::host::HostList, state: &mut crate::draw::State, up: &Upscale) -> bool {
+    use crate::object::This;
+
+    const SHADER_READ: u32 = 0x40;
+    const UNORDERED: u32 = 0x8;
+
+    let colour: This = up.colour as This;
+    let output: This = up.output as This;
+    let (Some(to), Some(from), Some(host)) = (
+        crate::resource::host_resource(output),
+        crate::resource::host_resource(colour),
+        crate::host::host(),
+    ) else {
+        return false;
+    };
+    let mut done = false;
+    if crate::texture::title_written(from) {
+        crate::texture::upload(list, colour, from);
+    }
+    list.twin_use(colour, false, false);
+    crate::list::ensure_state(list, colour, SHADER_READ);
+    crate::list::ensure_state(list, output, UNORDERED);
+
+    let input = |addr: u64| {
+        if addr == 0 {
+            return None;
+        }
+        let r: This = addr as This;
+        if !crate::resource::is_texture(r) {
+            return None;
+        }
+        let host_tex = crate::resource::host_resource(r)?;
+        if crate::texture::title_written(host_tex) {
+            crate::texture::upload(list, r, host_tex);
+        }
+        list.twin_use(r, false, false);
+        crate::list::ensure_state(list, r, SHADER_READ);
+        Some(host_tex)
+    };
+    if up.dlss {
+        let inputs = crate::dlss::Inputs {
+            colour: from,
+            depth: input(up.depth),
+            motion: input(up.motion),
+            exposure: input(up.exposure),
+            reactive: if crate::dlss::reactive() { input(up.reactive) } else { None },
+            output: to,
+            jitter: up.jitter,
+            motion_scale: up.motion_scale,
+            render: up.render,
+            reset: up.reset,
+            pre_exposure: up.pre_exposure,
+            near: up.near,
+            far: up.far,
+            frame_ms: up.frame_ms,
         };
-        if up.dlss {
-            let inputs = crate::dlss::Inputs {
-                colour: from,
-                depth: input(up.depth),
-                motion: input(up.motion),
-                exposure: input(up.exposure),
-                reactive: if crate::dlss::reactive() { input(up.reactive) } else { None },
-                output: to,
+        done = crate::dlss::record(&host.device, &list.list, &inputs);
+    }
+
+    if !done {
+        done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
+    }
+    if done {
+        crate::texture::host_written(output);
+        if crate::framegen::active() {
+            let (depth, motion) = (input(up.depth), input(up.motion));
+            // SAFETY: a live resource.
+            let max = unsafe { from.GetDesc() };
+            let inputs = crate::framegen::Inputs {
+                depth,
+                motion,
+                render: up.render,
+                max_render: [max.Width as u32, max.Height],
                 jitter: up.jitter,
                 motion_scale: up.motion_scale,
-                render: up.render,
+                frame_ms: up.frame_ms,
                 reset: up.reset,
-                pre_exposure: up.pre_exposure,
                 near: up.near,
                 far: up.far,
-                frame_ms: up.frame_ms,
+                fov_y: up.fov_y,
+                metres_per_unit: up.metres_per_unit,
             };
-            done = crate::dlss::record(&host.device, &list.list, &inputs);
+            crate::framegen::prepare(&host.device, &list.list, &inputs);
+            crate::dlssg::tag_inputs(&list.list, &inputs);
         }
-
-        if !done {
-            done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
-        }
-        if done {
-            crate::texture::host_written(output);
-            if crate::framegen::active() {
-                let (depth, motion) = (input(up.depth), input(up.motion));
-                // SAFETY: a live resource.
-                let max = unsafe { from.GetDesc() };
-                let inputs = crate::framegen::Inputs {
-                    depth,
-                    motion,
-                    render: up.render,
-                    max_render: [max.Width as u32, max.Height],
-                    jitter: up.jitter,
-                    motion_scale: up.motion_scale,
-                    frame_ms: up.frame_ms,
-                    reset: up.reset,
-                    near: up.near,
-                    far: up.far,
-                    fov_y: up.fov_y,
-                    metres_per_unit: up.metres_per_unit,
-                };
-                crate::framegen::prepare(&host.device, &list.list, &inputs);
-                crate::dlssg::tag_inputs(&list.list, &inputs);
-            }
-        }
-        state.after_external(list);
-    });
-    recorded && done
+    }
+    state.after_external(list);
+    done
 }
 
 /// For the upscale probe (`VICTORY_UPSCALE_PROBE=1`): each title texture's

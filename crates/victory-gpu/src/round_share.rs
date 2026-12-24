@@ -133,7 +133,15 @@ pub(crate) fn stamp_lists(lists: &[crate::object::This]) {
     if !on() {
         return;
     }
-    let stamp = stamp_now();
+    stamp_with(lists, stamp_now());
+}
+
+/// [`stamp_lists`] with the ticket taken when the title gave them (`VICTORY_THIN=1`: their
+/// host lists are known only when they are translated).
+pub(crate) fn stamp_with(lists: &[crate::object::This], stamp: u64) {
+    if !on() {
+        return;
+    }
     let mut uses_heaps = false;
     for &l in lists {
         if let Some(host) = crate::list::host_list(l) {

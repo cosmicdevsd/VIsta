@@ -1452,6 +1452,16 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Whether a title pipeline draws the decoration bake, as its host pipeline's
+/// `is_bake` says, without waiting for that to be made.
+#[cfg(windows)]
+pub(crate) fn bakes(this: This) -> bool {
+    !this.is_null()
+        && pipeline(this).shaders.iter().any(|s| {
+            crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()) || crate::bake_name::extra(s)
+        })
+}
+
 /// The compute stage's part in a producer and consumer chain
 /// (`crate::consumer_gate`), by its program's name.
 #[cfg(windows)]

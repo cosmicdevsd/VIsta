@@ -8425,6 +8425,7 @@ impl Meter {
         crate::watch::reservation_line(frames);
         crate::alias_later::line(frames);
         crate::list::sample_mask_line(frames);
+        crate::list::thin::line(frames);
         crate::copykeep::line();
         crate::shadow::back_line(frames);
         let [card_passes, card_pieces, card_compares] =

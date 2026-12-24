@@ -350,7 +350,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
         SAID.call_once(|| tracing::warn!("native bvh: the host device has no ray tracing"));
         return;
     }
-    crate::list::with_state(list, |host, state| {
+    let builds = builds.to_vec();
+    crate::list::external(list, Box::new(move |host, state| {
         let Ok(l4) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
         };
@@ -375,7 +376,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
             });
         }
         let mut batch = batch::on().then(batch::Batch::default);
-        for b in builds {
+        for b in &builds {
             build_one(&device, &device5, &l4, host, store, b, tier >= 11, batch.as_mut());
         }
         if batch.as_ref().is_some_and(batch::Batch::pending) {
@@ -383,7 +384,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
             barrier_all(&l4);
         }
         state.replay(host);
-    });
+    }));
     summary();
 }
 

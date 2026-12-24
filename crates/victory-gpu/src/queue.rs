@@ -57,6 +57,96 @@ enum Held {
     /// (`VICTORY_ALIAS_LATER=1`, [`crate::alias_later`]): the line stands here until the
     /// mapping thread has done that batch (its number).
     Alias(u64),
+    /// (SandBar) A submission whose lists are still being translated (`VICTORY_THIN=1`,
+    /// [`crate::list::thin`]), and its heap-round stamp ([`crate::round_share`]): the line
+    /// stands here until they are, then its parts take its place ([`unfold`]).
+    Lists(Recordings, AtomicU64),
+}
+
+/// The recordings of a submission, in order.
+#[cfg(windows)]
+type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+
+/// Whether every one of them is translated.
+#[cfg(windows)]
+fn translated(lists: &Recordings) -> bool {
+    lists.iter().all(|r| r.done())
+}
+
+/// Whether the queues have the line [`crate::list::thin`] needs: submissions and presents
+/// prepared by a thread of ours, waits cut into lists, and nothing waited for.
+#[cfg(windows)]
+pub(crate) fn line_on() -> bool {
+    async_present() && cuts() && crate::host::late()
+}
+
+/// A recording was translated to its end: a line may stand at it.
+#[cfg(windows)]
+pub(crate) fn line_moved() {
+    wake_releaser();
+}
+
+/// The title gives the queue lists whose calls are written down.
+#[cfg(windows)]
+fn submit_written(this: This, lists: &[This]) {
+    // The stamp first: what the title wrote for these lists is written by now.
+    let stamp = if crate::round_share::on() { crate::round_share::stamp_now() } else { 0 };
+    let recordings = crate::list::thin::submitted(lists);
+    if recordings.is_empty() {
+        return;
+    }
+    let pieces = vec![Held::Lists(recordings, AtomicU64::new(stamp))];
+    let Some(pieces) = later(this as usize, pieces) else {
+        return;
+    };
+    lock(&queue(this).held).extend(pieces);
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+    }
+    drop(waiting);
+    wake_releaser();
+}
+
+/// The parts of a submission whose lists are translated, as [`submit_cut`] gives them.
+#[cfg(windows)]
+fn unfold(recordings: &Recordings, stamp: u64) -> Vec<Held> {
+    let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+    crate::round_share::stamp_with(&lists, stamp);
+    if crate::bake_watch::on() {
+        crate::bake_watch::submit(
+            &lists
+                .iter()
+                .filter_map(|&l| crate::list::host_list(l).map(|h| std::ptr::from_ref(h) as usize))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut pieces = Vec::new();
+    for (waits, taken, order) in crate::list::detach_parts(&lists) {
+        pieces.extend(waits.into_iter().map(Held::Value));
+        pieces.push(Held::Run(taken, order));
+    }
+    pieces
+}
+
+/// Before a present: what the title gave its queues is translated to its end, the lines run
+/// on as far as they go meanwhile. (What it gives them behind this present is kept aside.)
+#[cfg(windows)]
+fn settle_written() {
+    loop {
+        release_held(false);
+        let next = lock(&WAITING).clone().into_iter().find_map(|q| {
+            // SAFETY: a live queue: one released is taken off the list.
+            let held = lock(unsafe { &(*(q as *const Queue)).held });
+            held.iter().find_map(|h| match h {
+                Held::Lists(lists, _) if !translated(lists) => Some(lists.clone()),
+                _ => None,
+            })
+        });
+        let Some(lists) = next else { return };
+        let _idle = crate::hitch::span(crate::hitch::Phase::Idle);
+        lists.iter().for_each(|r| r.wait());
+    }
 }
 
 /// The queues that hold something (their addresses).
@@ -554,8 +644,34 @@ pub(crate) fn release_held(all: bool) {
             let held_of = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held_of);
             loop {
+                // A submission whose lists are translated by now: its parts in its place.
+                // (Others only add to the line's end, so the place stays.)
+                if let Some(at) = held.iter().position(|h| matches!(h, Held::Lists(lists, _) if translated(lists)))
+                    && let Held::Lists(lists, stamp) = &held[at]
+                {
+                    let (lists, stamp) = (lists.clone(), stamp.load(Ordering::Acquire));
+                    RUNNING.store(q, Ordering::Release);
+                    drop(held);
+                    let parts = unfold(&lists, stamp);
+                    held = lock(held_of);
+                    held.splice(at..=at, parts);
+                    RUNNING.store(0, Ordering::Release);
+                    drop(lists);
+                    moved = true;
+                    continue;
+                }
                 match held.first() {
                     None => break,
+                    Some(Held::Lists(lists, _)) => {
+                        if !all {
+                            break;
+                        }
+                        let lists = lists.clone();
+                        drop(held);
+                        lists.iter().for_each(|r| r.wait());
+                        held = lock(held_of);
+                        continue;
+                    }
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
@@ -691,6 +807,8 @@ pub(crate) fn release_held(all: bool) {
                             }
                         }
                     }
+                    // (Unfolded above, never taken out here.)
+                    Held::Lists(..) => {}
                     // Done, or a present runs the lines out: waited for all the same.
                     Held::Alias(number) => crate::alias_later::wait(number),
                     // Behind what was sent to the card and not waited
@@ -723,10 +841,10 @@ fn raise_behind(q: usize, held: &[Held]) {
         return;
     }
     let now = crate::round_share::stamp_now();
-    let raise = |h: &Held| {
-        if let Held::Run(lists, _) = h {
-            crate::round_share::raise_lists(lists.iter().map(|l| l.host()), now);
-        }
+    let raise = |h: &Held| match h {
+        Held::Run(lists, _) => crate::round_share::raise_lists(lists.iter().map(|l| l.host()), now),
+        Held::Lists(_, stamp) => crate::round_share::raise(stamp, now),
+        _ => {}
     };
     held.iter().for_each(raise);
     if async_present() {
@@ -757,7 +875,7 @@ fn take_along(
             held.iter().map(|h| match h {
                 Held::Wait(fence, value) if crate::fence::completed(fence.as_this()) >= *value => Next::Met,
                 Held::Value(wait) if wait.met() => Next::Met,
-                Held::Wait(..) | Held::Value(_) | Held::Signal(..) | Held::Alias(_) => Next::Stop,
+                Held::Wait(..) | Held::Value(_) | Held::Signal(..) | Held::Alias(_) | Held::Lists(..) => Next::Stop,
                 Held::Run(more, more_order) => {
                     let after: Vec<&crate::host::HostList> = more_order.iter().map(|&i| more[i].host()).collect();
                     if crate::host::joinable(&runs, &after) {
@@ -889,6 +1007,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() && crate::list::thin::on() {
+            crate::flicker_catch::submitted(lists.len(), || 0);
+            submit_written(this, lists);
+            return;
+        }
         crate::round_share::stamp_lists(lists);
         crate::flicker_catch::submitted(lists.len(), || lists.iter().filter(|&&l| crate::list::host_list(l).is_none()).count());
         if cuts() && !this.is_null() {
@@ -1249,6 +1372,10 @@ fn present_now(named: Named, asked: Option<std::time::Instant>) {
     }
     #[cfg(not(windows))]
     let _ = asked;
+    #[cfg(windows)]
+    if crate::list::thin::on() {
+        settle_written();
+    }
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]

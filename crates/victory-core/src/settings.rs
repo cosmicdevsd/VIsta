@@ -95,6 +95,7 @@ pub const NOT_SETTINGS: &[&str] = &[
     "VICTORY_STREAM_AHEAD_CHILD",
     "VICTORY_SHADER_PACK_CHILD",
     "VICTORY_SETTINGS_SCHEDULE",
+    "VICTORY_X", // a stand-in name in the tests of ab.rs
 ];
 
 /// The variable naming the settings file (`none`: no file).
