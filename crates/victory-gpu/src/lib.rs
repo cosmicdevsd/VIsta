@@ -290,6 +290,8 @@ pub mod framegen;
 mod dlssg;
 mod dlssg_status;
 #[cfg(windows)]
+pub mod mfg;
+#[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
 mod ngx;

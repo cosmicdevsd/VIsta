@@ -307,7 +307,7 @@ fn the_multiplier_is_live() {
 /// `VICTORY_STREAMLINE_DIR`, DLSS-G support on this adapter, the proxy swap
 /// chain on a test window, then 6 s of presents with tagged depth and motion
 /// vectors and a still camera, and the frames DLSS-G showed for the last one
-/// (2: one generated).
+/// (2: one generated; `VICTORY_FRAME_GEN_MULT` asks for more).
 /// `cargo test -p victory-gpu streamline_probe -- --ignored --nocapture`
 #[test]
 #[ignore = "needs an RTX card, the Streamline DLLs (VICTORY_STREAMLINE_DIR) and the gpu lock; run by hand"]
@@ -316,6 +316,10 @@ fn streamline_probe() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
 
+    // `VICTORY_MFG_UNLOCKER_DLL`: with MFG Unlocker, loaded first as in a run.
+    if let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL") {
+        assert!(crate::mfg::load(std::path::Path::new(&dll)), "MFG Unlocker did not load");
+    }
     let api = sl::api().expect("Streamline");
     println!("interposer: {}", api.path.display());
     // SAFETY: plain D3D12/DXGI object creation and Streamline calls with live objects.
@@ -405,6 +409,7 @@ fn streamline_probe() {
         list.Close().unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let cam = std::sync::Arc::new(still_camera());
+        let pace = std::env::var("VICTORY_PROBE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut failed_presents = 0;
         let started = Instant::now();
         let mut presents = 0u64;
@@ -438,13 +443,19 @@ fn streamline_probe() {
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             before_present_with(Some(cam.clone()));
             if chain.Present(0, DXGI_PRESENT(0)).is_err() {
+                if failed_presents == 0 {
+                    println!("present {i} failed: {:?}", device.GetDeviceRemovedReason());
+                }
                 failed_presents += 1;
             }
             after_present();
             queue.Signal(&fence, i).unwrap();
-            while fence.GetCompletedValue() < i.saturating_sub(2) {
+            // One allocator, reset at the next frame: the card must be done with it.
+            while fence.GetCompletedValue() < i {
                 std::thread::yield_now();
             }
+            // `VICTORY_PROBE_MS`: a title's pace (else as fast as it goes).
+            std::thread::sleep(Duration::from_millis(pace));
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -476,7 +487,8 @@ fn streamline_probe() {
         let focused = GetForegroundWindow() == hwnd;
         println!("window focused at the end: {focused}");
         if focused {
-            assert_eq!(state.num_frames_actually_presented, 2, "DLSS-G did not generate");
+            let (_, frames) = pick_frames(asked_frames(), state.num_frames_to_generate_max, false);
+            assert_eq!(state.num_frames_actually_presented, frames + 1, "DLSS-G did not generate");
         }
         assert!(device.GetDeviceRemovedReason().is_ok());
     }

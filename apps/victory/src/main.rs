@@ -285,6 +285,11 @@ fn main() -> Result<()> {
     for line in settings.lines().into_iter().chain(render_plan.lines()) {
         tracing::info!("{line}");
     }
+    // MFG Unlocker, before a device is made or Streamline loaded.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("run") {
+        victory_gpu::mfg::load_unlocker();
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

@@ -250,6 +250,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MESH_DISPATCH_ONE", "Indirect mesh records of x alone run as (x, 1, 1), not as nothing."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),
     ("VICTORY_MESH_LINK", "Mesh programs over 32 KiB of outputs keep only what the pixel reads."),
+    ("VICTORY_MFG_UNLOCKER", "Lets RTX 20, 30 and 40 cards generate up to 6x with NVIDIA DLSS."),
     ("VICTORY_MIRROR_KNOWN", "A texture slot already showing its view skips the second view lookup."),
     ("VICTORY_MOD_MENU_PLAYER", "The F8 trainer in large plain text, with its finders under Set up."),
     ("VICTORY_NATIVE_BVH", "Builds native ray tracing structures beside the game's own builder."),

@@ -95,6 +95,8 @@ pub const NOT_SETTINGS: &[&str] = &[
     "VICTORY_STREAM_AHEAD_CHILD",
     "VICTORY_SHADER_PACK_CHILD",
     "VICTORY_SETTINGS_SCHEDULE",
+    "VICTORY_MFG_UNLOCKER_DLL", // the live probe of dlssg_tests.rs
+    "VICTORY_PROBE_MS", // the same
     "VICTORY_X", // a stand-in name in the tests of ab.rs
 ];
 
